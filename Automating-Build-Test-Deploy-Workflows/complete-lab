@@ -1,0 +1,720 @@
+Lab 4: Automating Build-Test-Deploy Workflows
+Objectives
+By the end of this lab, you will be able to:
+
+Set up and configure Tekton pipelines for complete CI/CD workflows
+Create automated build, test, and deployment processes using Tekton
+Implement Git-triggered deployment workflows
+Configure pipeline resources and tasks for application lifecycle management
+Troubleshoot common pipeline execution issues
+Understand the integration between Git repositories and Tekton pipelines
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Git version control system
+Knowledge of containerization concepts and Docker
+Understanding of YAML syntax and structure
+Basic command-line interface experience
+Completion of previous OpenShift/Kubernetes labs or equivalent experience
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides Linux-based cloud machines with all necessary tools pre-installed. Simply click Start Lab to access your environment. No need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+OpenShift cluster with Tekton Pipelines installed
+Git client and necessary CLI tools
+Sample application code repository
+Pre-configured storage and networking
+Task 1: Setting Up Tekton Pipeline Infrastructure
+Subtask 1.1: Verify Tekton Installation and Create Project
+First, let's verify that Tekton is properly installed and create a dedicated project for our pipeline work.
+
+Access your lab environment and open the terminal
+
+Login to OpenShift cluster:
+
+oc login -u developer -p developer
+Create a new project for the pipeline:
+oc new-project tekton-pipeline-lab
+Verify Tekton Pipelines installation:
+oc get pods -n openshift-pipelines
+Check available Tekton resources:
+oc api-resources | grep tekton
+Subtask 1.2: Install Tekton CLI (tkn)
+The Tekton CLI provides convenient commands for managing pipelines.
+
+Download and install tkn CLI:
+curl -LO https://github.com/tektoncd/cli/releases/latest/download/tkn_0.32.0_Linux_x86_64.tar.gz
+tar xvzf tkn_0.32.0_Linux_x86_64.tar.gz -C /tmp
+sudo mv /tmp/tkn /usr/local/bin
+Verify tkn installation:
+tkn version
+Subtask 1.3: Create Pipeline Service Account
+Create a service account with necessary permissions for the pipeline to access resources.
+
+Create service account:
+cat << EOF | oc apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-sa
+  namespace: tekton-pipeline-lab
+EOF
+Grant necessary permissions:
+oc adm policy add-scc-to-user privileged -z pipeline-sa
+oc adm policy add-role-to-user edit -z pipeline-sa
+Task 2: Creating the Complete Build-Test-Deploy Pipeline
+Subtask 2.1: Create Pipeline Tasks
+We'll create individual tasks for build, test, and deploy operations.
+
+Create the Git Clone Task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone-task
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: url
+      type: string
+      description: Repository URL to clone from
+    - name: revision
+      type: string
+      description: Revision to checkout
+      default: main
+  workspaces:
+    - name: source
+      description: The git repo will be cloned onto this workspace
+  steps:
+    - name: clone
+      image: alpine/git:latest
+      script: |
+        #!/bin/sh
+        set -eu
+        if [ -d "\$(workspaces.source.path)/.git" ]; then
+          echo "Repository already exists, pulling latest changes"
+          cd \$(workspaces.source.path)
+          git pull origin \$(params.revision)
+        else
+          echo "Cloning repository"
+          git clone \$(params.url) \$(workspaces.source.path)
+          cd \$(workspaces.source.path)
+          git checkout \$(params.revision)
+        fi
+        echo "Repository cloned successfully"
+EOF
+Create the Build Task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-task
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: image-name
+      type: string
+      description: Name of the image to build
+    - name: dockerfile-path
+      type: string
+      description: Path to Dockerfile
+      default: ./Dockerfile
+  workspaces:
+    - name: source
+      description: Workspace containing the source code
+  steps:
+    - name: build-image
+      image: quay.io/buildah/stable:latest
+      securityContext:
+        privileged: true
+      script: |
+        #!/bin/bash
+        set -e
+        cd \$(workspaces.source.path)
+        echo "Building container image: \$(params.image-name)"
+        buildah build-using-dockerfile \
+          --file \$(params.dockerfile-path) \
+          --tag \$(params.image-name) \
+          .
+        echo "Image built successfully"
+      volumeMounts:
+        - name: varlibcontainers
+          mountPath: /var/lib/containers
+  volumes:
+    - name: varlibcontainers
+      emptyDir: {}
+EOF
+Create the Test Task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: test-task
+  namespace: tekton-pipeline-lab
+spec:
+  workspaces:
+    - name: source
+      description: Workspace containing the source code
+  steps:
+    - name: run-tests
+      image: node:16-alpine
+      script: |
+        #!/bin/sh
+        set -e
+        cd \$(workspaces.source.path)
+        echo "Installing dependencies..."
+        if [ -f "package.json" ]; then
+          npm install
+          echo "Running tests..."
+          npm test
+        else
+          echo "No package.json found, running basic validation"
+          echo "Checking for common files..."
+          ls -la
+          if [ -f "app.js" ] || [ -f "index.js" ] || [ -f "server.js" ]; then
+            echo "Application files found - basic validation passed"
+          else
+            echo "Warning: No standard application files found"
+          fi
+        fi
+        echo "Tests completed successfully"
+EOF
+Create the Deploy Task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-task
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: app-name
+      type: string
+      description: Name of the application to deploy
+    - name: image-name
+      type: string
+      description: Container image to deploy
+  workspaces:
+    - name: source
+      description: Workspace containing deployment manifests
+  steps:
+    - name: deploy-app
+      image: quay.io/openshift/origin-cli:latest
+      script: |
+        #!/bin/bash
+        set -e
+        echo "Deploying application: \$(params.app-name)"
+        
+        # Create deployment if it doesn't exist
+        if ! oc get deployment \$(params.app-name) 2>/dev/null; then
+          echo "Creating new deployment"
+          oc create deployment \$(params.app-name) --image=\$(params.image-name)
+        else
+          echo "Updating existing deployment"
+          oc set image deployment/\$(params.app-name) \$(params.app-name)=\$(params.image-name)
+        fi
+        
+        # Create service if it doesn't exist
+        if ! oc get service \$(params.app-name) 2>/dev/null; then
+          echo "Exposing service"
+          oc expose deployment \$(params.app-name) --port=8080
+        fi
+        
+        # Create route if it doesn't exist
+        if ! oc get route \$(params.app-name) 2>/dev/null; then
+          echo "Creating route"
+          oc expose service \$(params.app-name)
+        fi
+        
+        echo "Deployment completed successfully"
+        oc get pods -l app=\$(params.app-name)
+EOF
+Subtask 2.2: Create the Complete Pipeline
+Now we'll create a pipeline that orchestrates all our tasks.
+
+Create the main pipeline:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: build-test-deploy-pipeline
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL
+    - name: git-revision
+      type: string
+      description: Git revision to checkout
+      default: main
+    - name: app-name
+      type: string
+      description: Application name
+    - name: image-name
+      type: string
+      description: Container image name
+  workspaces:
+    - name: shared-workspace
+      description: Shared workspace for pipeline tasks
+  tasks:
+    - name: clone-repository
+      taskRef:
+        name: git-clone-task
+      params:
+        - name: url
+          value: \$(params.git-url)
+        - name: revision
+          value: \$(params.git-revision)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+    
+    - name: build-application
+      taskRef:
+        name: build-task
+      params:
+        - name: image-name
+          value: \$(params.image-name)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      runAfter:
+        - clone-repository
+    
+    - name: test-application
+      taskRef:
+        name: test-task
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      runAfter:
+        - build-application
+    
+    - name: deploy-application
+      taskRef:
+        name: deploy-task
+      params:
+        - name: app-name
+          value: \$(params.app-name)
+        - name: image-name
+          value: \$(params.image-name)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      runAfter:
+        - test-application
+EOF
+Subtask 2.3: Create Sample Application
+Let's create a simple Node.js application to test our pipeline.
+
+Create application directory:
+mkdir -p ~/sample-app
+cd ~/sample-app
+Create package.json:
+cat << EOF > package.json
+{
+  "name": "sample-node-app",
+  "version": "1.0.0",
+  "description": "Sample Node.js application for Tekton pipeline",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "node test.js"
+  },
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}
+EOF
+Create main application file:
+cat << EOF > app.js
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 8080;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Tekton Pipeline!',
+    timestamp: new Date().toISOString(),
+    version: '1.0.0'
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+app.listen(port, () => {
+  console.log(\`Server running on port \${port}\`);
+});
+EOF
+Create test file:
+cat << EOF > test.js
+const http = require('http');
+
+console.log('Running basic application tests...');
+
+// Test 1: Check if app.js exists
+const fs = require('fs');
+if (fs.existsSync('./app.js')) {
+  console.log('✓ app.js file exists');
+} else {
+  console.log('✗ app.js file missing');
+  process.exit(1);
+}
+
+// Test 2: Check if package.json is valid
+try {
+  const pkg = require('./package.json');
+  if (pkg.name && pkg.version) {
+    console.log('✓ package.json is valid');
+  } else {
+    throw new Error('Invalid package.json');
+  }
+} catch (error) {
+  console.log('✗ package.json validation failed:', error.message);
+  process.exit(1);
+}
+
+console.log('All tests passed!');
+EOF
+Create Dockerfile:
+cat << EOF > Dockerfile
+FROM node:16-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install
+
+COPY . .
+
+EXPOSE 8080
+
+CMD ["npm", "start"]
+EOF
+Initialize Git repository and push to a Git service (for this lab, we'll simulate with a local repo):
+git init
+git add .
+git commit -m "Initial commit - sample Node.js application"
+Task 3: Implementing Git-Triggered Deployment Process
+Subtask 3.1: Create Pipeline Workspace
+Create a persistent volume claim for the pipeline workspace.
+
+Create PVC for pipeline workspace:
+cat << EOF | oc apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pipeline-workspace-pvc
+  namespace: tekton-pipeline-lab
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+EOF
+Subtask 3.2: Create and Run Pipeline
+Now let's create a PipelineRun to execute our complete workflow.
+
+Create PipelineRun:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: build-test-deploy-run-1
+  namespace: tekton-pipeline-lab
+spec:
+  serviceAccountName: pipeline-sa
+  pipelineRef:
+    name: build-test-deploy-pipeline
+  params:
+    - name: git-url
+      value: "https://github.com/tektoncd/pipeline.git"
+    - name: git-revision
+      value: "main"
+    - name: app-name
+      value: "sample-node-app"
+    - name: image-name
+      value: "sample-node-app:latest"
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+Monitor pipeline execution:
+tkn pipelinerun logs build-test-deploy-run-1 -f
+Check pipeline status:
+tkn pipelinerun list
+Get detailed pipeline run information:
+tkn pipelinerun describe build-test-deploy-run-1
+Subtask 3.3: Set Up Git Webhook Trigger
+Create a trigger to automatically run the pipeline when code is pushed to Git.
+
+Create TriggerTemplate:
+cat << EOF | oc apply -f -
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: git-trigger-template
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: git-repo-url
+      description: The git repository url
+    - name: git-revision
+      description: The git revision
+      default: main
+    - name: git-repo-name
+      description: The name of the deployment to be created / patched
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: build-test-deploy-run-
+      spec:
+        serviceAccountName: pipeline-sa
+        pipelineRef:
+          name: build-test-deploy-pipeline
+        params:
+          - name: git-url
+            value: \$(tt.params.git-repo-url)
+          - name: git-revision
+            value: \$(tt.params.git-revision)
+          - name: app-name
+            value: \$(tt.params.git-repo-name)
+          - name: image-name
+            value: \$(tt.params.git-repo-name):latest
+        workspaces:
+          - name: shared-workspace
+            persistentVolumeClaim:
+              claimName: pipeline-workspace-pvc
+EOF
+Create TriggerBinding:
+cat << EOF | oc apply -f -
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: git-trigger-binding
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: git-repo-url
+      value: \$(body.repository.url)
+    - name: git-revision
+      value: \$(body.head_commit.id)
+    - name: git-repo-name
+      value: \$(body.repository.name)
+EOF
+Create EventListener:
+cat << EOF | oc apply -f -
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: git-event-listener
+  namespace: tekton-pipeline-lab
+spec:
+  serviceAccountName: pipeline-sa
+  triggers:
+    - name: git-push-trigger
+      bindings:
+        - ref: git-trigger-binding
+      template:
+        ref: git-trigger-template
+EOF
+Expose the EventListener:
+oc expose service el-git-event-listener
+Get the webhook URL:
+echo "Webhook URL: http://$(oc get route el-git-event-listener -o jsonpath='{.spec.host}')"
+Subtask 3.4: Test the Complete Workflow
+Let's test our pipeline by running it manually and verifying all components work.
+
+Create a new PipelineRun with our sample application:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: sample-app-pipeline-run
+  namespace: tekton-pipeline-lab
+spec:
+  serviceAccountName: pipeline-sa
+  pipelineRef:
+    name: build-test-deploy-pipeline
+  params:
+    - name: git-url
+      value: "https://github.com/nodeshift-starters/nodejs-rest-http.git"
+    - name: git-revision
+      value: "main"
+    - name: app-name
+      value: "nodejs-sample-app"
+    - name: image-name
+      value: "nodejs-sample-app:v1.0"
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+Monitor the pipeline execution:
+tkn pipelinerun logs sample-app-pipeline-run -f
+Check if the application was deployed successfully:
+oc get deployments
+oc get services
+oc get routes
+Test the deployed application:
+APP_URL=$(oc get route nodejs-sample-app -o jsonpath='{.spec.host}')
+curl http://$APP_URL
+Troubleshooting Common Issues
+Issue 1: Pipeline Tasks Failing
+Problem: Tasks fail with permission errors Solution:
+
+# Check service account permissions
+oc describe sa pipeline-sa
+
+# Add additional permissions if needed
+oc adm policy add-scc-to-user anyuid -z pipeline-sa
+Issue 2: Workspace Mount Issues
+Problem: Workspace not mounting correctly Solution:
+
+# Check PVC status
+oc get pvc pipeline-workspace-pvc
+
+# Recreate PVC if needed
+oc delete pvc pipeline-workspace-pvc
+# Then recreate using the command from Subtask 3.1
+Issue 3: Image Build Failures
+Problem: Buildah fails to build images Solution:
+
+# Ensure privileged security context
+oc adm policy add-scc-to-user privileged -z pipeline-sa
+
+# Check if storage is available
+oc describe pvc pipeline-workspace-pvc
+Issue 4: Git Clone Issues
+Problem: Cannot clone repository Solution:
+
+# Test Git connectivity
+oc run test-git --image=alpine/git --rm -it -- git clone <your-repo-url>
+
+# Check if repository URL is accessible
+curl -I <your-repo-url>
+Verification and Testing
+Verify Pipeline Components
+List all created resources:
+# Check tasks
+tkn task list
+
+# Check pipelines
+tkn pipeline list
+
+# Check pipeline runs
+tkn pipelinerun list
+Verify trigger components:
+oc get triggertemplate
+oc get triggerbinding
+oc get eventlistener
+Check deployed applications:
+oc get all -l app=nodejs-sample-app
+Test End-to-End Workflow
+Simulate a Git webhook trigger:
+WEBHOOK_URL=$(oc get route el-git-event-listener -o jsonpath='{.spec.host}')
+
+curl -X POST http://$WEBHOOK_URL \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "repository": {
+      "url": "https://github.com/nodeshift-starters/nodejs-rest-http.git",
+      "name": "test-app"
+    },
+    "head_commit": {
+      "id": "main"
+    }
+  }'
+Monitor the triggered pipeline:
+tkn pipelinerun list
+# Get the latest run name and monitor it
+tkn pipelinerun logs <latest-run-name> -f
+Advanced Configuration
+Adding Quality Gates
+You can enhance the pipeline by adding quality gates and additional testing phases:
+
+Create a code quality task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: code-quality-task
+  namespace: tekton-pipeline-lab
+spec:
+  workspaces:
+    - name: source
+  steps:
+    - name: lint-code
+      image: node:16-alpine
+      script: |
+        #!/bin/sh
+        cd \$(workspaces.source.path)
+        if [ -f "package.json" ]; then
+          npm install
+          # Add linting tools
+          npm install --save-dev eslint
+          # Run basic linting
+          npx eslint . --ext .js || echo "Linting completed with warnings"
+        fi
+        echo "Code quality check completed"
+EOF
+Adding Notifications
+You can add notification capabilities to inform teams about pipeline status:
+
+Create notification task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: notify-task
+  namespace: tekton-pipeline-lab
+spec:
+  params:
+    - name: message
+      type: string
+      description: Notification message
+  steps:
+    - name: send-notification
+      image: curlimages/curl:latest
+      script: |
+        #!/bin/sh
+        echo "Notification: \$(params.message)"
+        # Add webhook call to Slack, Teams, etc.
+        # curl -X POST -H 'Content-type: application/json' \
+        #   --data '{"text":"\$(params.message)"}' \
+        #   YOUR_WEBHOOK_URL
+EOF
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Set up a complete Tekton CI/CD pipeline that automates the entire application lifecycle from source code to deployment
+Created individual tasks for git cloning, building, testing, and deploying applications
+Implemented automated workflows that can be triggered by Git events
+Configured webhook-based triggers that enable continuous deployment when code changes are pushed
+Learned troubleshooting techniques for common pipeline issues
+Gained hands-on experience with enterprise-grade DevOps automation tools
+Why This Matters:
+
+Modern software development relies heavily on automation to ensure consistent, reliable, and fast delivery of applications. The skills you've developed in this lab are essential for:
+
+DevOps Engineers who need to implement CI/CD pipelines in enterprise environments
+Software Developers who want to understand how their code moves from development to production
+System Administrators who manage application deployment processes
+Cloud Engineers working with container orchestration platforms
+The Tekton pipeline you've built represents industry best practices for:
+
+Separation of concerns with individual tasks for each workflow stage
+Reusability through parameterized tasks and pipelines
+Scalability using Kubernetes-native resources
+Security through proper service account management and permissions
+This automation foundation will serve you well as you continue to work with OpenShift, Kubernetes, and cloud-native application development. The principles and patterns you've learned here can be applied to more complex scenarios involving multiple environments, advanced testing strategies, and enterprise integration requirements.
+
+Next Steps: Consider exploring advanced Tekton features such as conditional execution, parallel task execution, and integration with external systems like artifact repositories and monitoring tools.
