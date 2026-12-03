@@ -1,0 +1,21 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: Trigger
+metadata:
+  name: advanced-trigger
+  namespace: tekton-triggers-lab
+spec:
+  bindings:
+    - ref: hello-trigger-binding
+  template:
+    ref: advanced-trigger-template
+  interceptors:
+    - name: "verify-github-payload"
+      ref:
+        name: "github"
+      params:
+        - name: "secretRef"
+          value:
+            secretName: github-webhook-secret
+            secretKey: secretToken
+        - name: "eventTypes"
+          value: ["push"]

@@ -1,0 +1,22 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-task
+  namespace: tekton-triggers-lab
+spec:
+  workspaces:
+    - name: source
+      description: The workspace containing the source code
+  steps:
+    - name: build
+      image: ubuntu:20.04
+      script: |
+        #!/bin/bash
+        set -e
+        echo "Starting build process..."
+        cd $(workspaces.source.path)/source
+        echo "Files in repository:"
+        ls -la
+        echo "Build completed successfully!"
+        echo "Build timestamp: $(date)" > build-info.txt
+        cat build-info.txt

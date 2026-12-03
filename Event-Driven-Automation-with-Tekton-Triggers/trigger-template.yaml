@@ -1,0 +1,29 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: hello-trigger-template
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: git-repo-url
+      description: The git repository URL
+    - name: git-revision
+      description: The git revision (commit SHA)
+      default: main
+    - name: trigger-message
+      description: Message from the trigger
+      default: "Triggered by webhook event"
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: hello-pipeline-run-
+        namespace: tekton-triggers-lab
+      spec:
+        pipelineRef:
+          name: hello-pipeline
+        params:
+          - name: message
+            value: "$(tt.params.trigger-message) - Commit: $(tt.params.git-revision)"
+          - name: repository-url
+            value: $(tt.params.git-repo-url)

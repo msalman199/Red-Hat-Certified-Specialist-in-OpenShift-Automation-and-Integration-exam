@@ -1,0 +1,640 @@
+Lab 13: Event-Driven Automation with Tekton Triggers
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the fundamentals of event-driven automation in Kubernetes environments
+Install and configure Tekton Triggers components including EventListeners, TriggerBindings, and TriggerTemplates
+Create automated pipeline execution workflows triggered by external events
+Set up and test Git webhook integrations with Tekton Triggers
+Implement secure event handling with proper authentication and authorization
+Troubleshoot common issues in event-driven pipeline automation
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Tekton Pipelines and Tasks from previous labs
+Knowledge of Git workflows and webhook concepts
+Understanding of YAML configuration files
+Basic command-line interface experience
+Technical Requirements:
+
+Access to a Kubernetes cluster (provided by Al Nafi cloud machines)
+kubectl command-line tool
+Git repository access (GitHub, GitLab, or similar)
+Text editor or IDE
+Ready-to-Use Cloud Machines
+Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to access your environment. No need to build your own VM or install additional software - everything is ready to use!
+
+Your cloud machine includes:
+
+Kubernetes cluster with admin access
+kubectl pre-configured
+Tekton Pipelines already installed
+Git client
+Text editors (nano, vim)
+Task 1: Install and Configure Tekton Triggers
+Subtask 1.1: Install Tekton Triggers
+First, let's install Tekton Triggers in your Kubernetes cluster.
+
+Verify Tekton Pipelines Installation
+kubectl get pods -n tekton-pipelines
+Install Tekton Triggers
+kubectl apply --filename https://storage.googleapis.com/tekton-releases/triggers/latest/release.yaml
+Verify Triggers Installation
+kubectl get pods -n tekton-pipelines
+Wait for all pods to be in Running status before proceeding.
+
+Check Installed CRDs (Custom Resource Definitions)
+kubectl get crd | grep triggers
+You should see resources like eventlisteners.triggers.tekton.dev, triggerbindings.triggers.tekton.dev, and triggertemplates.triggers.tekton.dev.
+
+Subtask 1.2: Create a Namespace for Our Lab
+Create a dedicated namespace
+kubectl create namespace tekton-triggers-lab
+Set the namespace as default for this session
+kubectl config set-context --current --namespace=tekton-triggers-lab
+Subtask 1.3: Create a Basic Pipeline
+Let's create a simple pipeline that will be triggered by events.
+
+Create a basic Task
+cat << 'EOF' > hello-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: hello-task
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: message
+      type: string
+      default: "Hello from Tekton Triggers!"
+    - name: repository-url
+      type: string
+      default: "https://github.com/example/repo"
+  steps:
+    - name: echo-message
+      image: ubuntu:20.04
+      script: |
+        #!/bin/bash
+        echo "$(params.message)"
+        echo "Repository URL: $(params.repository-url)"
+        echo "Pipeline triggered successfully!"
+        date
+EOF
+Apply the Task
+kubectl apply -f hello-task.yaml
+Create a Pipeline
+cat << 'EOF' > hello-pipeline.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: hello-pipeline
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: message
+      type: string
+      default: "Hello from Pipeline!"
+    - name: repository-url
+      type: string
+      default: "https://github.com/example/repo"
+  tasks:
+    - name: hello-task
+      taskRef:
+        name: hello-task
+      params:
+        - name: message
+          value: $(params.message)
+        - name: repository-url
+          value: $(params.repository-url)
+EOF
+Apply the Pipeline
+kubectl apply -f hello-pipeline.yaml
+Task 2: Set up Tekton Triggers Components
+Subtask 2.1: Create TriggerTemplate
+The TriggerTemplate defines what should be created when an event is received.
+
+Create TriggerTemplate
+cat << 'EOF' > trigger-template.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: hello-trigger-template
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: git-repo-url
+      description: The git repository URL
+    - name: git-revision
+      description: The git revision (commit SHA)
+      default: main
+    - name: trigger-message
+      description: Message from the trigger
+      default: "Triggered by webhook event"
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: hello-pipeline-run-
+        namespace: tekton-triggers-lab
+      spec:
+        pipelineRef:
+          name: hello-pipeline
+        params:
+          - name: message
+            value: "$(tt.params.trigger-message) - Commit: $(tt.params.git-revision)"
+          - name: repository-url
+            value: $(tt.params.git-repo-url)
+EOF
+Apply the TriggerTemplate
+kubectl apply -f trigger-template.yaml
+Subtask 2.2: Create TriggerBinding
+The TriggerBinding extracts data from the incoming event and maps it to parameters.
+
+Create TriggerBinding for GitHub webhooks
+cat << 'EOF' > trigger-binding.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: hello-trigger-binding
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: git-repo-url
+      value: $(body.repository.clone_url)
+    - name: git-revision
+      value: $(body.head_commit.id)
+    - name: trigger-message
+      value: "GitHub webhook triggered by $(body.pusher.name)"
+EOF
+Apply the TriggerBinding
+kubectl apply -f trigger-binding.yaml
+Subtask 2.3: Create Trigger
+The Trigger connects the TriggerBinding and TriggerTemplate.
+
+Create Trigger
+cat << 'EOF' > trigger.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: Trigger
+metadata:
+  name: hello-trigger
+  namespace: tekton-triggers-lab
+spec:
+  bindings:
+    - ref: hello-trigger-binding
+  template:
+    ref: hello-trigger-template
+  interceptors:
+    - name: "verify-github-payload"
+      ref:
+        name: "github"
+      params:
+        - name: "secretRef"
+          value:
+            secretName: github-webhook-secret
+            secretKey: secretToken
+        - name: "eventTypes"
+          value: ["push"]
+EOF
+Create the webhook secret (we'll use a simple secret for this lab)
+kubectl create secret generic github-webhook-secret \
+  --from-literal=secretToken=mysecrettoken \
+  -n tekton-triggers-lab
+Apply the Trigger
+kubectl apply -f trigger.yaml
+Subtask 2.4: Create EventListener
+The EventListener creates a service that listens for incoming events.
+
+Create EventListener
+cat << 'EOF' > event-listener.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: hello-event-listener
+  namespace: tekton-triggers-lab
+spec:
+  serviceAccountName: tekton-triggers-sa
+  triggers:
+    - triggerRef: hello-trigger
+EOF
+Create Service Account with proper permissions
+cat << 'EOF' > service-account.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tekton-triggers-sa
+  namespace: tekton-triggers-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tekton-triggers-role
+  namespace: tekton-triggers-lab
+rules:
+  - apiGroups: ["triggers.tekton.dev"]
+    resources: ["eventlisteners", "triggerbindings", "triggertemplates", "triggers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns", "pipelineresources", "taskruns"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tekton-triggers-binding
+  namespace: tekton-triggers-lab
+subjects:
+  - kind: ServiceAccount
+    name: tekton-triggers-sa
+    namespace: tekton-triggers-lab
+roleRef:
+  kind: Role
+  name: tekton-triggers-role
+  apiGroup: rbac.authorization.k8s.io
+EOF
+Apply the Service Account configuration
+kubectl apply -f service-account.yaml
+Apply the EventListener
+kubectl apply -f event-listener.yaml
+Verify EventListener is running
+kubectl get eventlistener
+kubectl get pods -l eventlistener=hello-event-listener
+Task 3: Expose EventListener Service
+Subtask 3.1: Create Service to Expose EventListener
+Check the automatically created service
+kubectl get svc
+Create a NodePort service for external access
+cat << 'EOF' > eventlistener-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: el-hello-event-listener-external
+  namespace: tekton-triggers-lab
+spec:
+  type: NodePort
+  selector:
+    eventlistener: hello-event-listener
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080
+EOF
+Apply the service
+kubectl apply -f eventlistener-service.yaml
+Get the service details
+kubectl get svc el-hello-event-listener-external
+Task 4: Test Event-Driven Automation
+Subtask 4.1: Test with Manual HTTP Request
+Before setting up Git webhooks, let's test our EventListener manually.
+
+Create a test payload file
+cat << 'EOF' > test-payload.json
+{
+  "repository": {
+    "clone_url": "https://github.com/test-user/test-repo.git"
+  },
+  "head_commit": {
+    "id": "abc123def456"
+  },
+  "pusher": {
+    "name": "test-user"
+  }
+}
+EOF
+Get the cluster IP for testing
+CLUSTER_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+echo "Cluster IP: $CLUSTER_IP"
+Send a test request
+curl -X POST \
+  -H "Content-Type: application/json" \
+  -H "X-GitHub-Event: push" \
+  -H "X-Hub-Signature-256: sha256=$(echo -n "$(cat test-payload.json)" | openssl dgst -sha256 -hmac "mysecrettoken" | cut -d' ' -f2)" \
+  -d @test-payload.json \
+  http://$CLUSTER_IP:30080
+Check if PipelineRun was created
+kubectl get pipelineruns
+View the PipelineRun logs
+# Get the latest PipelineRun name
+PIPELINERUN_NAME=$(kubectl get pipelineruns --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}')
+echo "Latest PipelineRun: $PIPELINERUN_NAME"
+
+# View the logs
+kubectl logs -f pipelinerun/$PIPELINERUN_NAME
+Subtask 4.2: Set up Git Webhook (GitHub Example)
+Now let's set up a real Git webhook. For this example, we'll use GitHub, but similar steps apply to GitLab or other Git providers.
+
+Get the external URL for your EventListener
+If you're using a cloud provider, you might need to create an Ingress or LoadBalancer:
+
+# For this lab, we'll use port-forwarding to simulate external access
+kubectl port-forward svc/el-hello-event-listener-external 8080:8080 &
+Create a simple test repository or use an existing one
+For this lab, you can use any GitHub repository you have access to.
+
+Configure GitHub Webhook
+In your GitHub repository:
+
+Go to Settings → Webhooks
+Click Add webhook
+Set Payload URL to: http://your-external-ip:30080 (or use a service like ngrok for local testing)
+Set Content type to: application/json
+Set Secret to: mysecrettoken
+Select Just the push event
+Click Add webhook
+Subtask 4.3: Test with Real Git Push
+Make a change to your repository
+# Clone your repository (replace with your actual repo)
+git clone https://github.com/your-username/your-repo.git
+cd your-repo
+
+# Make a simple change
+echo "Testing Tekton Triggers - $(date)" >> test-file.txt
+git add test-file.txt
+git commit -m "Test Tekton Triggers automation"
+git push origin main
+Monitor for new PipelineRuns
+# Watch for new PipelineRuns
+kubectl get pipelineruns -w
+Check the logs of the triggered PipelineRun
+# Get the latest PipelineRun
+LATEST_RUN=$(kubectl get pipelineruns --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}')
+kubectl logs -f pipelinerun/$LATEST_RUN
+Task 5: Advanced Trigger Configurations
+Subtask 5.1: Create a More Complex Pipeline
+Let's create a more realistic CI/CD pipeline that includes code checkout and build steps.
+
+Create a Git clone Task
+cat << 'EOF' > git-clone-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone-task
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: url
+      description: Repository URL to clone from
+      type: string
+    - name: revision
+      description: Revision to checkout
+      type: string
+      default: main
+  workspaces:
+    - name: output
+      description: The git repo will be cloned onto this workspace
+  steps:
+    - name: clone
+      image: alpine/git:latest
+      script: |
+        #!/bin/sh
+        set -e
+        echo "Cloning repository $(params.url) at revision $(params.revision)"
+        git clone $(params.url) $(workspaces.output.path)/source
+        cd $(workspaces.output.path)/source
+        git checkout $(params.revision)
+        echo "Repository cloned successfully"
+        ls -la $(workspaces.output.path)/source
+EOF
+Create a build Task
+cat << 'EOF' > build-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-task
+  namespace: tekton-triggers-lab
+spec:
+  workspaces:
+    - name: source
+      description: The workspace containing the source code
+  steps:
+    - name: build
+      image: ubuntu:20.04
+      script: |
+        #!/bin/bash
+        set -e
+        echo "Starting build process..."
+        cd $(workspaces.source.path)/source
+        echo "Files in repository:"
+        ls -la
+        echo "Build completed successfully!"
+        echo "Build timestamp: $(date)" > build-info.txt
+        cat build-info.txt
+EOF
+Apply the new Tasks
+kubectl apply -f git-clone-task.yaml
+kubectl apply -f build-task.yaml
+Create an advanced Pipeline
+cat << 'EOF' > advanced-pipeline.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: advanced-pipeline
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: repository-url
+      type: string
+    - name: revision
+      type: string
+      default: main
+  workspaces:
+    - name: shared-workspace
+  tasks:
+    - name: clone-repository
+      taskRef:
+        name: git-clone-task
+      params:
+        - name: url
+          value: $(params.repository-url)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: shared-workspace
+    - name: build-application
+      taskRef:
+        name: build-task
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      runAfter:
+        - clone-repository
+EOF
+Apply the advanced Pipeline
+kubectl apply -f advanced-pipeline.yaml
+Subtask 5.2: Update TriggerTemplate for Advanced Pipeline
+Create an updated TriggerTemplate
+cat << 'EOF' > advanced-trigger-template.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: advanced-trigger-template
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: git-repo-url
+      description: The git repository URL
+    - name: git-revision
+      description: The git revision
+      default: main
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: advanced-pipeline-run-
+        namespace: tekton-triggers-lab
+      spec:
+        pipelineRef:
+          name: advanced-pipeline
+        params:
+          - name: repository-url
+            value: $(tt.params.git-repo-url)
+          - name: revision
+            value: $(tt.params.git-revision)
+        workspaces:
+          - name: shared-workspace
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 1Gi
+EOF
+Apply the updated TriggerTemplate
+kubectl apply -f advanced-trigger-template.yaml
+Update the Trigger to use the new template
+cat << 'EOF' > advanced-trigger.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: Trigger
+metadata:
+  name: advanced-trigger
+  namespace: tekton-triggers-lab
+spec:
+  bindings:
+    - ref: hello-trigger-binding
+  template:
+    ref: advanced-trigger-template
+  interceptors:
+    - name: "verify-github-payload"
+      ref:
+        name: "github"
+      params:
+        - name: "secretRef"
+          value:
+            secretName: github-webhook-secret
+            secretKey: secretToken
+        - name: "eventTypes"
+          value: ["push"]
+EOF
+Apply the updated Trigger
+kubectl apply -f advanced-trigger.yaml
+Update EventListener to use the new Trigger
+cat << 'EOF' > advanced-event-listener.yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: advanced-event-listener
+  namespace: tekton-triggers-lab
+spec:
+  serviceAccountName: tekton-triggers-sa
+  triggers:
+    - triggerRef: advanced-trigger
+EOF
+Apply the updated EventListener
+kubectl apply -f advanced-event-listener.yaml
+Task 6: Monitoring and Troubleshooting
+Subtask 6.1: Monitor EventListener Logs
+View EventListener pod logs
+kubectl logs -l eventlistener=advanced-event-listener -f
+Check EventListener status
+kubectl describe eventlistener advanced-event-listener
+Subtask 6.2: Debug Common Issues
+Check if services are running
+kubectl get pods,svc,eventlistener
+Verify RBAC permissions
+kubectl auth can-i create pipelineruns --as=system:serviceaccount:tekton-triggers-lab:tekton-triggers-sa
+Test webhook connectivity
+# Test internal connectivity
+kubectl run test-pod --image=curlimages/curl --rm -it --restart=Never -- \
+  curl -X POST -H "Content-Type: application/json" \
+  -d '{"test": "data"}' \
+  http://el-advanced-event-listener:8080
+Subtask 6.3: View Pipeline Execution History
+List all PipelineRuns
+kubectl get pipelineruns --sort-by=.metadata.creationTimestamp
+Get detailed information about a specific run
+kubectl describe pipelinerun <pipelinerun-name>
+View TaskRun logs
+kubectl get taskruns
+kubectl logs -f taskrun/<taskrun-name>
+Troubleshooting Tips
+Common Issues and Solutions
+Issue 1: EventListener pod not starting
+
+Check RBAC permissions
+Verify service account exists
+Check for resource constraints
+kubectl describe pod -l eventlistener=advanced-event-listener
+kubectl get events --sort-by=.metadata.creationTimestamp
+Issue 2: Webhook not triggering pipelines
+
+Verify webhook URL is accessible
+Check webhook secret matches
+Examine EventListener logs for errors
+kubectl logs -l eventlistener=advanced-event-listener
+Issue 3: Pipeline fails to start
+
+Check TriggerTemplate syntax
+Verify Pipeline and Task definitions exist
+Check workspace and volume configurations
+kubectl get pipelines,tasks
+kubectl describe triggertemplate advanced-trigger-template
+Issue 4: Git clone fails
+
+Verify repository URL is accessible
+Check if repository is private (may need authentication)
+Ensure revision/branch exists
+kubectl logs -f taskrun/<git-clone-taskrun-name>
+Conclusion
+Congratulations! You have successfully completed Lab 13 on Event-Driven Automation with Tekton Triggers. Here's what you accomplished:
+
+Key Achievements
+Installed and Configured Tekton Triggers: You set up the complete Tekton Triggers ecosystem including EventListeners, TriggerBindings, TriggerTemplates, and Triggers.
+
+Created Event-Driven Pipelines: You built pipelines that automatically execute in response to external events, specifically Git webhook events.
+
+Implemented Webhook Integration: You successfully configured and tested Git webhook integration, enabling automatic pipeline execution on code changes.
+
+Built Advanced Automation Workflows: You created sophisticated pipelines that include code checkout, build processes, and proper workspace management.
+
+Mastered Troubleshooting: You learned how to monitor, debug, and resolve common issues in event-driven automation systems.
+
+Why This Matters
+Event-driven automation is crucial in modern DevOps and CI/CD practices because it:
+
+Reduces Manual Intervention: Automatically triggers builds and deployments when code changes
+Improves Development Velocity: Enables faster feedback loops and continuous integration
+Ensures Consistency: Standardizes build and deployment processes across teams
+Enhances Reliability: Reduces human error in repetitive tasks
+Scales Operations: Handles multiple repositories and teams efficiently
+Real-World Applications
+The skills you've learned apply directly to:
+
+Continuous Integration/Continuous Deployment (CI/CD) pipelines
+GitOps workflows for infrastructure and application management
+Automated testing triggered by code commits
+Multi-environment deployments based on branch strategies
+Compliance and security scanning automation
+Next Steps
+To further enhance your event-driven automation skills:
+
+Explore Tekton Chains for supply chain security
+Implement multi-cluster trigger scenarios
+Integrate with monitoring and alerting systems
+Practice with different event sources (container registries, issue trackers)
+Study advanced interceptor configurations for complex event filtering
+You now have the foundation to implement robust, event-driven automation systems that are essential for modern cloud-native development workflows. These skills directly support the Red Hat Certified Specialist in OpenShift Automation and Integration certification objectives.

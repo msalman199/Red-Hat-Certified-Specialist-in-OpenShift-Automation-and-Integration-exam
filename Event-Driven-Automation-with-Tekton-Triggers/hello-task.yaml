@@ -1,0 +1,22 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: hello-task
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: message
+      type: string
+      default: "Hello from Tekton Triggers!"
+    - name: repository-url
+      type: string
+      default: "https://github.com/example/repo"
+  steps:
+    - name: echo-message
+      image: ubuntu:20.04
+      script: |
+        #!/bin/bash
+        echo "$(params.message)"
+        echo "Repository URL: $(params.repository-url)"
+        echo "Pipeline triggered successfully!"
+        date

@@ -1,0 +1,22 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: hello-pipeline
+  namespace: tekton-triggers-lab
+spec:
+  params:
+    - name: message
+      type: string
+      default: "Hello from Pipeline!"
+    - name: repository-url
+      type: string
+      default: "https://github.com/example/repo"
+  tasks:
+    - name: hello-task
+      taskRef:
+        name: hello-task
+      params:
+        - name: message
+          value: $(params.message)
+        - name: repository-url
+          value: $(params.repository-url)
