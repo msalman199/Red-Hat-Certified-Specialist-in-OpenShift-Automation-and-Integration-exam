@@ -1,0 +1,359 @@
+Lab 5: Introduction to OpenShift GitOps (ArgoCD)
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the core concepts of GitOps and its benefits in container orchestration
+Install and configure OpenShift GitOps (ArgoCD) on an OpenShift cluster
+Create and manage ArgoCD applications using declarative configuration
+Deploy a sample application using GitOps principles and best practices
+Monitor application synchronization status and troubleshoot deployment issues
+Implement automated deployment workflows using Git repositories as the source of truth
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes and OpenShift concepts (pods, services, deployments)
+Familiarity with Git version control system and repository management
+Knowledge of YAML syntax and Kubernetes manifest files
+Experience with command-line interface (CLI) operations
+Understanding of container concepts and containerized applications
+Basic knowledge of CI/CD principles and deployment strategies
+Lab Environment Setup
+Good News! Al Nafi provides you with ready-to-use Linux-based cloud machines with OpenShift already configured. Simply click Start Lab to begin - no need to build your own virtual machine or install OpenShift from scratch.
+
+Your lab environment includes:
+
+Pre-configured OpenShift cluster with administrative access
+Command-line tools (oc, kubectl) already installed
+Internet connectivity for accessing Git repositories
+Web browser access to OpenShift and ArgoCD web consoles
+Task 1: Install OpenShift GitOps (ArgoCD)
+Subtask 1.1: Verify OpenShift Cluster Access
+First, let's ensure you have proper access to your OpenShift cluster and verify the current status.
+
+Open your terminal and verify cluster connectivity:
+oc whoami
+oc cluster-info
+Check the current projects in your cluster:
+oc get projects
+Verify you have cluster-admin privileges:
+oc auth can-i create projects
+oc auth can-i '*' '*' --all-namespaces
+Subtask 1.2: Install OpenShift GitOps Operator
+The OpenShift GitOps Operator provides ArgoCD as a managed service within OpenShift.
+
+Create the OpenShift GitOps Operator subscription:
+cat << EOF | oc apply -f -
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openshift-gitops-operator
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: openshift-gitops-operator
+  namespace: openshift-gitops-operator
+spec:
+  targetNamespaces:
+  - openshift-gitops-operator
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: openshift-gitops-operator
+  namespace: openshift-gitops-operator
+spec:
+  channel: latest
+  installPlanApproval: Automatic
+  name: openshift-gitops-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+EOF
+Wait for the operator to be installed and verify its status:
+oc get csv -n openshift-gitops-operator
+Check that the operator pods are running:
+oc get pods -n openshift-gitops-operator
+Subtask 1.3: Verify ArgoCD Installation
+The OpenShift GitOps Operator automatically creates an ArgoCD instance in the openshift-gitops namespace.
+
+Check if the openshift-gitops namespace was created:
+oc get namespace openshift-gitops
+Verify ArgoCD components are running:
+oc get pods -n openshift-gitops
+Check ArgoCD services:
+oc get svc -n openshift-gitops
+Verify the ArgoCD route for web access:
+oc get route -n openshift-gitops
+Subtask 1.4: Access ArgoCD Web Console
+Get the ArgoCD server URL:
+ARGOCD_URL=$(oc get route openshift-gitops-server -n openshift-gitops -o jsonpath='{.spec.host}')
+echo "ArgoCD URL: https://$ARGOCD_URL"
+Get the initial admin password:
+ARGOCD_PASSWORD=$(oc get secret openshift-gitops-cluster -n openshift-gitops -o jsonpath='{.data.admin\.password}' | base64 -d)
+echo "ArgoCD Admin Password: $ARGOCD_PASSWORD"
+Open your web browser and navigate to the ArgoCD URL
+Login with username admin and the password obtained above
+Task 2: Configure and Deploy a Sample Application Using GitOps Principles
+Subtask 2.1: Prepare Git Repository
+For this lab, we'll use a sample application repository. In a real-world scenario, you would use your own Git repository.
+
+Create a new project for our sample application:
+oc new-project gitops-demo
+Create a sample application manifest directory structure:
+mkdir -p ~/gitops-demo/manifests
+cd ~/gitops-demo
+Create a simple web application deployment manifest:
+cat << EOF > manifests/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  namespace: gitops-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sample-app
+  template:
+    metadata:
+      labels:
+        app: sample-app
+    spec:
+      containers:
+      - name: sample-app
+        image: nginx:1.21
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+EOF
+Create a service manifest:
+cat << EOF > manifests/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app-service
+  namespace: gitops-demo
+spec:
+  selector:
+    app: sample-app
+  ports:
+  - protocol: TCP
+    port: 80
+    targetPort: 80
+  type: ClusterIP
+EOF
+Create a route for external access:
+cat << EOF > manifests/route.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: sample-app-route
+  namespace: gitops-demo
+spec:
+  to:
+    kind: Service
+    name: sample-app-service
+  port:
+    targetPort: 80
+EOF
+Subtask 2.2: Create ArgoCD Application Using CLI
+Install ArgoCD CLI tool:
+curl -sSL -o /tmp/argocd-linux-amd64 https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+sudo install -m 555 /tmp/argocd-linux-amd64 /usr/local/bin/argocd
+Login to ArgoCD using CLI:
+argocd login $ARGOCD_URL --username admin --password $ARGOCD_PASSWORD --insecure
+Create an ArgoCD application pointing to our local manifests:
+argocd app create sample-app \
+  --repo https://github.com/redhat-developer-demos/openshift-gitops-examples.git \
+  --path apps/bgd/overlays/bgd \
+  --dest-server https://kubernetes.default.svc \
+  --dest-namespace gitops-demo \
+  --sync-policy automated \
+  --auto-prune \
+  --self-heal
+Subtask 2.3: Create ArgoCD Application Using YAML Manifest
+Alternatively, you can create the ArgoCD application using a YAML manifest, which is more aligned with GitOps principles.
+
+Create an ArgoCD Application manifest:
+cat << EOF > argocd-application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sample-gitops-app
+  namespace: openshift-gitops
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/redhat-developer-demos/openshift-gitops-examples.git
+    targetRevision: HEAD
+    path: apps/bgd/overlays/bgd
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gitops-demo
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+EOF
+Apply the ArgoCD application:
+oc apply -f argocd-application.yaml
+Subtask 2.4: Monitor Application Deployment
+Check the application status using ArgoCD CLI:
+argocd app list
+argocd app get sample-gitops-app
+Monitor the application synchronization:
+argocd app sync sample-gitops-app
+argocd app wait sample-gitops-app
+Verify the application pods are running:
+oc get pods -n gitops-demo
+Check the application service and route:
+oc get svc,route -n gitops-demo
+Get the application URL and test access:
+APP_URL=$(oc get route -n gitops-demo -o jsonpath='{.items[0].spec.host}')
+echo "Application URL: http://$APP_URL"
+curl -s http://$APP_URL
+Subtask 2.5: Demonstrate GitOps Workflow
+Now let's demonstrate how GitOps automatically synchronizes changes from the Git repository.
+
+In the ArgoCD web console, navigate to your application
+
+Observe the current application state and resource tree
+
+Note the sync status and last sync time
+
+Monitor real-time synchronization by watching the application:
+
+watch -n 5 'argocd app get sample-gitops-app | grep -E "(Health|Sync)"'
+Subtask 2.6: Test Application Scaling
+Check current application status in ArgoCD web console
+
+Note the number of replicas currently running
+
+Verify current pod count:
+
+oc get pods -n gitops-demo -l app=bgd
+The application will automatically maintain the desired state as defined in the Git repository
+Subtask 2.7: Explore ArgoCD Features
+Application Health Monitoring: Check application health status:
+argocd app get sample-gitops-app --output json | jq '.status.health'
+Sync History: View synchronization history:
+argocd app history sample-gitops-app
+Resource Details: Get detailed resource information:
+argocd app resources sample-gitops-app
+Application Logs: View application logs through ArgoCD:
+argocd app logs sample-gitops-app
+Troubleshooting Common Issues
+Issue 1: ArgoCD Operator Installation Fails
+Symptoms: Operator pods are not starting or CSV shows failed status
+
+Solution:
+
+# Check operator logs
+oc logs -n openshift-gitops-operator deployment/openshift-gitops-operator-controller-manager
+
+# Verify subscription status
+oc get subscription -n openshift-gitops-operator -o yaml
+
+# If needed, delete and recreate subscription
+oc delete subscription openshift-gitops-operator -n openshift-gitops-operator
+# Then reapply the subscription manifest
+Issue 2: Application Sync Fails
+Symptoms: Application shows "OutOfSync" or "Degraded" status
+
+Solution:
+
+# Check application details for error messages
+argocd app get sample-gitops-app
+
+# Force manual sync
+argocd app sync sample-gitops-app --force
+
+# Check resource events
+oc get events -n gitops-demo --sort-by='.lastTimestamp'
+Issue 3: Cannot Access ArgoCD Web Console
+Symptoms: ArgoCD URL is not accessible or shows certificate errors
+
+Solution:
+
+# Verify route exists and is properly configured
+oc get route openshift-gitops-server -n openshift-gitops -o yaml
+
+# Check ArgoCD server pod status
+oc get pods -n openshift-gitops -l app.kubernetes.io/name=openshift-gitops-server
+
+# If using self-signed certificates, access with --insecure flag
+Issue 4: Permission Denied Errors
+Symptoms: ArgoCD cannot deploy resources due to RBAC issues
+
+Solution:
+
+# Check ArgoCD service account permissions
+oc get clusterrolebinding | grep gitops
+
+# Verify namespace exists and ArgoCD has access
+oc auth can-i create deployments --namespace=gitops-demo --as=system:serviceaccount:openshift-gitops:openshift-gitops-argocd-application-controller
+Best Practices and Security Considerations
+GitOps Security Best Practices
+Repository Access Control:
+
+Use private repositories for sensitive configurations
+Implement proper Git branch protection rules
+Use SSH keys or personal access tokens for authentication
+RBAC Configuration:
+
+Follow principle of least privilege
+Create specific service accounts for different applications
+Regularly audit and review permissions
+Secret Management:
+
+Never store secrets in Git repositories
+Use OpenShift Secrets or external secret management tools
+Implement secret rotation policies
+Monitoring and Observability
+Application Health Checks:
+# Set up health checks for your applications
+argocd app set sample-gitops-app --sync-policy automated --auto-prune --self-heal
+Notification Configuration:
+# Configure notifications for sync failures
+argocd app set sample-gitops-app --sync-option CreateNamespace=true
+Conclusion
+Congratulations! You have successfully completed Lab 5: Introduction to OpenShift GitOps (ArgoCD).
+
+What You Accomplished
+In this lab, you have:
+
+Installed OpenShift GitOps: Successfully deployed the OpenShift GitOps Operator and ArgoCD instance, providing you with a powerful GitOps platform for managing applications declaratively.
+
+Configured GitOps Workflows: Created and configured ArgoCD applications that automatically synchronize application state from Git repositories, demonstrating the core principle of GitOps where Git serves as the single source of truth.
+
+Deployed Applications Declaratively: Used GitOps principles to deploy a sample application, showing how infrastructure and application configurations can be managed through version-controlled manifests.
+
+Monitored Application State: Learned to use ArgoCD's monitoring capabilities to track application health, synchronization status, and deployment history.
+
+Implemented Automation: Configured automated synchronization policies that ensure your applications maintain their desired state without manual intervention.
+
+Why This Matters
+GitOps represents a paradigm shift in how we manage and deploy applications in Kubernetes environments. The skills you've learned are crucial because:
+
+Reliability: GitOps ensures consistent, repeatable deployments by treating infrastructure as code
+Auditability: Every change is tracked in Git, providing complete deployment history and rollback capabilities
+Security: Declarative configurations reduce the attack surface and enable better security practices
+Scalability: GitOps workflows scale efficiently across multiple clusters and environments
+Developer Experience: Developers can deploy applications using familiar Git workflows
+Next Steps
+To further develop your GitOps expertise:
+
+Explore multi-cluster deployments with ArgoCD
+Implement advanced sync policies and hooks
+Integrate GitOps with CI/CD pipelines
+Study ArgoCD ApplicationSets for managing multiple applications
+Practice with Helm charts and Kustomize overlays in GitOps workflows
+This foundation in OpenShift GitOps will serve you well as you continue your journey toward Red Hat Certified Specialist in OpenShift Automation and Integration certification and in real-world container orchestration scenarios.
