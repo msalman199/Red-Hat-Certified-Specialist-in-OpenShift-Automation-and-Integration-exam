@@ -1,0 +1,54 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: security-policy-check
+  namespace: security-pipeline-lab
+spec:
+  description: Enforce a security gate based on upstream scan results
+  params:
+    - name: dockerfile-result
+      type: string
+      description: Result from the Dockerfile lint task
+    - name: container-result
+      type: string
+      description: Result from the container image scan task
+  results:
+    - name: policy-decision
+      description: APPROVED or BLOCKED
+  steps:
+    - name: policy-enforcement
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      script: |
+        #!/bin/sh
+        set -e
+
+        echo "=== Security Policy Enforcement ==="
+        echo "Dockerfile Lint Result: $(params.dockerfile-result)"
+        echo "Container Scan Result: $(params.container-result)"
+        echo
+
+        FAILED_CHECKS=0
+
+        if [ "$(params.dockerfile-result)" = "FAILED" ]; then
+          echo "SECURITY GATE FAILED: Dockerfile security issues detected"
+          FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        else
+          echo "SECURITY GATE PASSED: Dockerfile security check"
+        fi
+
+        if [ "$(params.container-result)" = "FAILED" ]; then
+          echo "SECURITY GATE FAILED: Container vulnerabilities detected"
+          FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        else
+          echo "SECURITY GATE PASSED: Container security check"
+        fi
+
+        echo
+        if [ "$FAILED_CHECKS" -eq 0 ]; then
+          echo "ALL SECURITY GATES PASSED - DEPLOYMENT APPROVED"
+          printf "APPROVED" > $(results.policy-decision.path)
+        else
+          echo "$FAILED_CHECKS SECURITY GATE(S) FAILED - DEPLOYMENT BLOCKED"
+          printf "BLOCKED" > $(results.policy-decision.path)
+          exit 1
+        fi

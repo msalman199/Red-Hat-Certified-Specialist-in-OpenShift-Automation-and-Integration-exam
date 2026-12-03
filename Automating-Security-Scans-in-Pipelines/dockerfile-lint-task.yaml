@@ -1,0 +1,30 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: dockerfile-lint
+  namespace: security-pipeline-lab
+spec:
+  description: Lint a Dockerfile for security best practices using Hadolint
+  workspaces:
+    - name: source
+      description: Workspace containing the Dockerfile
+  results:
+    - name: lint-result
+      description: PASSED or FAILED result of the Dockerfile lint
+  steps:
+    - name: hadolint
+      image: hadolint/hadolint:2.12.0-alpine
+      script: |
+        #!/bin/sh
+        set -e
+
+        echo "Linting Dockerfile for security issues..."
+
+        if hadolint $(workspaces.source.path)/Dockerfile; then
+          echo "Dockerfile passed security linting"
+          printf "PASSED" > $(results.lint-result.path)
+        else
+          echo "Dockerfile failed security linting"
+          printf "FAILED" > $(results.lint-result.path)
+          exit 1
+        fi

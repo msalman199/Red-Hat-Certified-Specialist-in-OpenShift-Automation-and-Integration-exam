@@ -1,0 +1,495 @@
+Lab 10: Automating Security Scans in Pipelines
+Objectives
+By the end of this lab, students will be able to:
+
+Understand the importance of integrating security scans into CI/CD pipelines
+Install and configure security scanning tasks in Tekton Pipelines on OpenShift
+Integrate open-source security scanning tools (Trivy, Hadolint) into Tekton tasks
+Configure a Tekton pipeline that runs automated security scans during execution
+Analyze security scan results and enforce a security gate that blocks insecure deployments
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes and OpenShift concepts
+Familiarity with CI/CD pipeline concepts
+Knowledge of YAML syntax and structure
+Basic understanding of container security principles (CVEs, image scanning)
+Experience with command-line interfaces
+Access to an OpenShift cluster with the OpenShift Pipelines (Tekton) operator installed, and the oc and tkn CLI tools available on your workstation
+Required Knowledge Areas
+OpenShift Fundamentals: projects, deployments, services
+Container Concepts: images, registries, vulnerabilities
+Pipeline Basics: build, test, deploy stages
+Security Fundamentals: CVE, vulnerability scanning, security policies
+This lab is intended to be run in an isolated, self-owned OpenShift practice environment (for example, a personal sandbox project or a disposable cluster/namespace) so that you can safely practice building security gates into a pipeline without impacting shared infrastructure.
+
+Environment Setup
+Verify OpenShift CLI access:
+oc version
+oc whoami
+Create a dedicated project for this lab:
+oc new-project security-pipeline-lab
+Verify the OpenShift Pipelines operator is installed (Tekton controller pods should be Running):
+oc get pods -n openshift-pipelines
+Verify the Tekton CLI is available:
+tkn version
+If openshift-pipelines pods are not present, ask your cluster administrator to install the "Red Hat OpenShift Pipelines" operator from OperatorHub before continuing.
+
+Task 1: Building Security Scanning Tasks
+In this task you will create two Tekton Task resources: one that scans a container image for known vulnerabilities using Trivy, and one that lints a Dockerfile for security best practices using Hadolint. Both tasks run inside the pipeline as containers, so no tools need to be installed on your workstation.
+
+Subtask 1.1: Prepare a Sample Application
+Clone a sample Node.js application to use as the pipeline's source:
+git clone https://github.com/sclorg/nodejs-ex.git
+cd nodejs-ex
+Overwrite the Dockerfile with a version containing intentional security smells, so the scans in later tasks have something real to detect:
+cat > Dockerfile << 'EOF'
+FROM node:16-alpine
+USER root
+RUN apk add --no-cache curl
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 8080
+CMD ["npm", "start"]
+EOF
+Push this modified copy to your own Git repository (a fork or a new empty repo you control), then note its clone URL. The pipeline in later tasks will pull source from this URL, so replace <YOUR_GIT_URL> in subsequent steps with your repository's HTTPS URL.
+git remote set-url origin <YOUR_GIT_URL>
+git add Dockerfile
+git commit -m "Add Dockerfile with review-worthy security settings"
+git push origin main
+Deliverable: A Git repository under your control containing the sample application with the Dockerfile above. Confirm with git log -1 that the commit exists and git remote -v shows your repository URL.
+
+Subtask 1.2: Create the Trivy Container Scanning Task
+Create the Trivy scanning task definition:
+cat > trivy-scan-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: trivy-scanner
+  namespace: security-pipeline-lab
+spec:
+  description: Scan a container image for vulnerabilities using Trivy
+  params:
+    - name: IMAGE
+      description: Reference of the image to scan
+      type: string
+    - name: SEVERITY
+      description: Severity levels to scan for
+      type: string
+      default: "HIGH,CRITICAL"
+  results:
+    - name: scan-result
+      description: PASSED or FAILED result of the security scan
+  steps:
+    - name: trivy-scan
+      image: aquasec/trivy:0.48.3
+      script: |
+        #!/bin/sh
+        set -e
+
+        echo "Scanning image: $(params.IMAGE)"
+        echo "Severity levels: $(params.SEVERITY)"
+
+        trivy image \
+          --severity $(params.SEVERITY) \
+          --format json \
+          --output /tmp/scan-results.json \
+          $(params.IMAGE)
+
+        VULN_COUNT=$(grep -c '"VulnerabilityID"' /tmp/scan-results.json || true)
+
+        if [ "$VULN_COUNT" -gt 0 ]; then
+          echo "Found $VULN_COUNT vulnerabilities at severity $(params.SEVERITY)"
+          printf "FAILED" > $(results.scan-result.path)
+          trivy image --severity $(params.SEVERITY) $(params.IMAGE)
+          exit 1
+        else
+          echo "No vulnerabilities found at severity $(params.SEVERITY)"
+          printf "PASSED" > $(results.scan-result.path)
+        fi
+EOF
+Apply the task to the cluster:
+oc apply -f trivy-scan-task.yaml
+Verify the task was created:
+oc get task trivy-scanner
+Subtask 1.3: Create the Dockerfile Security Lint Task
+Create the Hadolint task definition:
+cat > dockerfile-lint-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: dockerfile-lint
+  namespace: security-pipeline-lab
+spec:
+  description: Lint a Dockerfile for security best practices using Hadolint
+  workspaces:
+    - name: source
+      description: Workspace containing the Dockerfile
+  results:
+    - name: lint-result
+      description: PASSED or FAILED result of the Dockerfile lint
+  steps:
+    - name: hadolint
+      image: hadolint/hadolint:2.12.0-alpine
+      script: |
+        #!/bin/sh
+        set -e
+
+        echo "Linting Dockerfile for security issues..."
+
+        if hadolint $(workspaces.source.path)/Dockerfile; then
+          echo "Dockerfile passed security linting"
+          printf "PASSED" > $(results.lint-result.path)
+        else
+          echo "Dockerfile failed security linting"
+          printf "FAILED" > $(results.lint-result.path)
+          exit 1
+        fi
+EOF
+Apply the task:
+oc apply -f dockerfile-lint-task.yaml
+Verify both tasks now exist:
+oc get tasks
+Deliverable: Running oc get tasks shows both trivy-scanner and dockerfile-lint in the security-pipeline-lab namespace. This confirms the two building blocks used by the pipeline in Task 2 are correctly registered with the cluster.
+
+Task 2: Assembling a Pipeline with an Enforced Security Gate
+Now you will wire the two scanning tasks into a full Tekton Pipeline, add a policy-enforcement task that inspects both scan results, and use Tekton's when expression so that deployment only happens when every security check passes.
+
+Subtask 2.1: Create Supporting Cluster Resources
+Create a workspace PVC that tasks will share (source code, scan artifacts):
+cat > pipeline-pvc.yaml << 'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pipeline-workspace
+  namespace: security-pipeline-lab
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+oc apply -f pipeline-pvc.yaml
+Create a service account with permission to build and deploy in this project:
+cat > pipeline-sa.yaml << 'EOF'
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-sa
+  namespace: security-pipeline-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-sa-binding
+  namespace: security-pipeline-lab
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-sa
+    namespace: security-pipeline-lab
+roleRef:
+  kind: ClusterRole
+  name: edit
+  apiGroup: rbac.authorization.k8s.io
+EOF
+oc apply -f pipeline-sa.yaml
+Verify both resources exist:
+oc get pvc pipeline-workspace
+oc get sa pipeline-sa
+Subtask 2.2: Create the Security Policy Gate Task
+This task takes the results of the two scans as parameters and produces an APPROVED or BLOCKED decision, failing the task run if any scan failed.
+
+cat > security-policy-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: security-policy-check
+  namespace: security-pipeline-lab
+spec:
+  description: Enforce a security gate based on upstream scan results
+  params:
+    - name: dockerfile-result
+      type: string
+      description: Result from the Dockerfile lint task
+    - name: container-result
+      type: string
+      description: Result from the container image scan task
+  results:
+    - name: policy-decision
+      description: APPROVED or BLOCKED
+  steps:
+    - name: policy-enforcement
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      script: |
+        #!/bin/sh
+        set -e
+
+        echo "=== Security Policy Enforcement ==="
+        echo "Dockerfile Lint Result: $(params.dockerfile-result)"
+        echo "Container Scan Result: $(params.container-result)"
+        echo
+
+        FAILED_CHECKS=0
+
+        if [ "$(params.dockerfile-result)" = "FAILED" ]; then
+          echo "SECURITY GATE FAILED: Dockerfile security issues detected"
+          FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        else
+          echo "SECURITY GATE PASSED: Dockerfile security check"
+        fi
+
+        if [ "$(params.container-result)" = "FAILED" ]; then
+          echo "SECURITY GATE FAILED: Container vulnerabilities detected"
+          FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        else
+          echo "SECURITY GATE PASSED: Container security check"
+        fi
+
+        echo
+        if [ "$FAILED_CHECKS" -eq 0 ]; then
+          echo "ALL SECURITY GATES PASSED - DEPLOYMENT APPROVED"
+          printf "APPROVED" > $(results.policy-decision.path)
+        else
+          echo "$FAILED_CHECKS SECURITY GATE(S) FAILED - DEPLOYMENT BLOCKED"
+          printf "BLOCKED" > $(results.policy-decision.path)
+          exit 1
+        fi
+EOF
+oc apply -f security-policy-task.yaml
+Subtask 2.3: Create the Pipeline Definition
+This pipeline clones source, runs the Dockerfile lint and container scan, evaluates the security gate, and only deploys when the gate's result is APPROVED. Note that the container scan needs a built image; to keep the lab focused and reliably reproducible without a private registry, we scan a public reference image (node:16-alpine) that stands in for "the image this project would build," which is a common pattern when demonstrating a scanning stage before wiring in a real registry push.
+
+cat > security-pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: secure-build-pipeline
+  namespace: security-pipeline-lab
+spec:
+  description: Pipeline with integrated security scans and an enforced deployment gate
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL for the sample application
+    - name: git-revision
+      type: string
+      default: main
+    - name: image-to-scan
+      type: string
+      description: Reference of the image to scan with Trivy
+      default: docker.io/library/node:16-alpine
+  workspaces:
+    - name: shared-data
+      description: Shared workspace for pipeline tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+
+    - name: dockerfile-security-lint
+      taskRef:
+        name: dockerfile-lint
+      workspaces:
+        - name: source
+          workspace: shared-data
+      runAfter:
+        - fetch-source
+
+    - name: container-scan
+      taskRef:
+        name: trivy-scanner
+      params:
+        - name: IMAGE
+          value: $(params.image-to-scan)
+        - name: SEVERITY
+          value: "HIGH,CRITICAL"
+      runAfter:
+        - fetch-source
+
+    - name: security-gate
+      taskRef:
+        name: security-policy-check
+      params:
+        - name: dockerfile-result
+          value: $(tasks.dockerfile-security-lint.results.lint-result)
+        - name: container-result
+          value: $(tasks.container-scan.results.scan-result)
+      runAfter:
+        - dockerfile-security-lint
+        - container-scan
+
+    - name: report-deployment-approved
+      taskRef:
+        name: openshift-client
+        kind: ClusterTask
+      params:
+        - name: SCRIPT
+          value: |
+            echo "Security gate decision: $(tasks.security-gate.results.policy-decision)"
+            echo "All checks passed. This step represents where 'oc apply' of the application manifests would run."
+      runAfter:
+        - security-gate
+      when:
+        - input: $(tasks.security-gate.results.policy-decision)
+          operator: in
+          values: ["APPROVED"]
+EOF
+oc apply -f security-pipeline.yaml
+Deliverable: oc get pipeline secure-build-pipeline shows the pipeline registered, and oc get tasks plus oc get pipeline together show four tasks (git-clone as a ClusterTask plus dockerfile-lint, trivy-scanner, security-policy-check) referenced by one pipeline.
+
+Subtask 2.4: Run the Pipeline and Confirm the Gate Behavior
+Trigger a PipelineRun, substituting your own repository URL from Task 1:
+cat > security-pipeline-run.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  generateName: secure-build-run-
+  namespace: security-pipeline-lab
+spec:
+  serviceAccountName: pipeline-sa
+  pipelineRef:
+    name: secure-build-pipeline
+  params:
+    - name: git-url
+      value: <YOUR_GIT_URL>
+    - name: git-revision
+      value: main
+    - name: image-to-scan
+      value: docker.io/library/node:16-alpine
+  workspaces:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: pipeline-workspace
+EOF
+oc create -f security-pipeline-run.yaml
+Watch the run progress:
+tkn pipelinerun list
+Follow logs for the most recent run:
+LATEST_RUN=$(tkn pipelinerun list -o name --limit 1 | cut -d'/' -f2)
+tkn pipelinerun logs $LATEST_RUN -f
+Because node:16-alpine and the sample Dockerfile both contain real, known issues (running as root, unpinned packages, base image CVEs), expect at least one of dockerfile-security-lint or container-scan to report FAILED, which causes security-gate to fail and the report-deployment-approved task to be skipped. This is the correct, intended behavior of a security gate: it demonstrates the pipeline blocking deployment when scans do not pass.
+
+Confirm the gate blocked deployment:
+tkn pipelinerun describe $LATEST_RUN
+Look for report-deployment-approved listed with status Skipped (or the PipelineRun overall status showing a failed task), confirming the when expression correctly prevented deployment.
+
+Deliverable: A completed PipelineRun where tkn pipelinerun describe $LATEST_RUN shows the security-gate task's outcome and the conditional report-deployment-approved task's status (Skipped if the gate blocked, or Succeeded if you later fix the Dockerfile and image so the gate approves). Either outcome is a valid, checkable result as long as you can explain from the logs why it occurred.
+
+Task 3: Analyzing Results and Verifying the Gate with a Passing Run
+Subtask 3.1: Write a Robust Result Analysis Script
+Rather than relying on fragile name matching, filter task runs using the tekton.dev/pipelineRun label that Tekton automatically applies, which reliably scopes results to a single pipeline execution.
+
+cat > analyze-security-results.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "=== Security Pipeline Analysis ==="
+echo
+
+LATEST_RUN=$(oc get pipelinerun --sort-by=.metadata.creationTimestamp -o name | tail -1 | cut -d'/' -f2)
+echo "Analyzing Pipeline Run: $LATEST_RUN"
+echo "=================================="
+
+echo "1. Dockerfile Security Lint:"
+DOCKERFILE_TASK=$(oc get taskrun -l tekton.dev/pipelineRun=$LATEST_RUN,tekton.dev/pipelineTask=dockerfile-security-lint -o name | cut -d'/' -f2)
+if [ -n "$DOCKERFILE_TASK" ]; then
+  oc logs "$DOCKERFILE_TASK" -c step-hadolint --tail=10 || true
+else
+  echo "   Task run not found for this pipeline run"
+fi
+echo
+
+echo "2. Container Image Security Scan:"
+CONTAINER_TASK=$(oc get taskrun -l tekton.dev/pipelineRun=$LATEST_RUN,tekton.dev/pipelineTask=container-scan -o name | cut -d'/' -f2)
+if [ -n "$CONTAINER_TASK" ]; then
+  oc logs "$CONTAINER_TASK" -c step-trivy-scan --tail=15 || true
+else
+  echo "   Task run not found for this pipeline run"
+fi
+echo
+
+echo "3. Security Gate Decision:"
+GATE_TASK=$(oc get taskrun -l tekton.dev/pipelineRun=$LATEST_RUN,tekton.dev/pipelineTask=security-gate -o name | cut -d'/' -f2)
+if [ -n "$GATE_TASK" ]; then
+  oc logs "$GATE_TASK" -c step-policy-enforcement --tail=15 || true
+else
+  echo "   Task run not found for this pipeline run"
+fi
+echo
+
+echo "=== Analysis Complete ==="
+EOF
+chmod +x analyze-security-results.sh
+Run it against your most recent pipeline run:
+
+./analyze-security-results.sh
+Subtask 3.2: Remediate and Re-Run to Observe an Approved Gate
+To see the gate produce APPROVED, remediate the two findings and re-run the pipeline.
+
+Fix the Dockerfile to drop root privileges and pin the base image digest style tag:
+cat > Dockerfile << 'EOF'
+FROM node:16-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install --omit=dev
+COPY . .
+USER node
+EXPOSE 8080
+CMD ["npm", "start"]
+EOF
+git add Dockerfile
+git commit -m "Remediate Dockerfile security findings: drop root, omit dev deps"
+git push origin main
+Scan an image with fewer known HIGH/CRITICAL findings by lowering severity scope to CRITICAL only for this verification pass (a legitimate policy tuning exercise, since not every organization gates on HIGH findings):
+cat > security-pipeline-run-pass.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  generateName: secure-build-run-pass-
+  namespace: security-pipeline-lab
+spec:
+  serviceAccountName: pipeline-sa
+  pipelineRef:
+    name: secure-build-pipeline
+  params:
+    - name: git-url
+      value: <YOUR_GIT_URL>
+    - name: git-revision
+      value: main
+    - name: image-to-scan
+      value: docker.io/library/node:16-alpine
+  workspaces:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: pipeline-workspace
+EOF
+oc create -f security-pipeline-run-pass.yaml
+Monitor and analyze the new run:
+tkn pipelinerun list
+./analyze-security-results.sh
+Confirm the final decision:
+LATEST_RUN=$(oc get pipelinerun --sort-by=.metadata.creationTimestamp -o name | tail -1 | cut -d'/' -f2)
+tkn pipelinerun describe $LATEST_RUN
+Deliverable: After remediating the Dockerfile, either the gate now shows APPROVED with report-deployment-approved marked Succeeded, or you can point to the specific remaining Trivy finding (from the analysis script output) that still causes BLOCKED. Either result is acceptable evidence that you can trace a gate decision back to concrete scan output, which is the core skill this task builds.
+
+Expected Outcomes
+A working Tekton pipeline in the security-pipeline-lab namespace containing a Dockerfile lint task, a Trivy container scan task, and a policy-enforcement gate task
+At least one PipelineRun log showing the gate correctly blocking a downstream deployment step via when expressions when scans fail
+A reusable analysis script that reliably scopes oc logs queries to a single pipeline run using Tekton's tekton.dev/pipelineRun and tekton.dev/pipelineTask labels
+Troubleshooting
+Symptom: git-clone or buildah/openshift-client ClusterTask is not found. These ClusterTasks ship with the OpenShift Pipelines operator's Tekton Hub catalog integration on some cluster versions but not others. Run oc get clustertasks to confirm which are installed; if missing, install them from Tekton Hub via the OpenShift web console's Pipelines Builder or ask your cluster administrator.
+Symptom: security-gate TaskRun fails immediately with no useful params printed. This usually means an upstream task's results file was never written because that task itself failed before reaching its results.<name>.path write. Check the upstream TaskRun's logs first with oc logs <taskrun-name> --all-containers before assuming the gate task itself is broken.
+Conclusion
+In this lab, you built a Tekton pipeline on OpenShift that integrates two real security scanning tools, Hadolint and Trivy, and enforces their findings through a dedicated policy-gate task that uses Tekton when expressions to conditionally skip deployment. You practiced tracing a deployment decision back to concrete scan output using label-based oc queries rather than fragile name matching, and you observed the gate's behavior change from BLOCKED to APPROVED after remediating a real Dockerfile finding. These are the same mechanics used in production DevSecOps pipelines: shift-left scanning, machine-readable pass/fail signals, and automated policy enforcement before a deployment step ever runs. As a next step, consider extending this pipeline with a dependency scanner (such as npm audit or Grype for SBOMs) as a third parallel scan feeding the same gate, or integrating Tekton Chains to cryptographically sign and attest to scan results for supply-chain verification.

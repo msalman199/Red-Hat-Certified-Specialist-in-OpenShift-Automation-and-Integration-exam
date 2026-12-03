@@ -1,0 +1,45 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: trivy-scanner
+  namespace: security-pipeline-lab
+spec:
+  description: Scan a container image for vulnerabilities using Trivy
+  params:
+    - name: IMAGE
+      description: Reference of the image to scan
+      type: string
+    - name: SEVERITY
+      description: Severity levels to scan for
+      type: string
+      default: "HIGH,CRITICAL"
+  results:
+    - name: scan-result
+      description: PASSED or FAILED result of the security scan
+  steps:
+    - name: trivy-scan
+      image: aquasec/trivy:0.48.3
+      script: |
+        #!/bin/sh
+        set -e
+
+        echo "Scanning image: $(params.IMAGE)"
+        echo "Severity levels: $(params.SEVERITY)"
+
+        trivy image \
+          --severity $(params.SEVERITY) \
+          --format json \
+          --output /tmp/scan-results.json \
+          $(params.IMAGE)
+
+        VULN_COUNT=$(grep -c '"VulnerabilityID"' /tmp/scan-results.json || true)
+
+        if [ "$VULN_COUNT" -gt 0 ]; then
+          echo "Found $VULN_COUNT vulnerabilities at severity $(params.SEVERITY)"
+          printf "FAILED" > $(results.scan-result.path)
+          trivy image --severity $(params.SEVERITY) $(params.IMAGE)
+          exit 1
+        else
+          echo "No vulnerabilities found at severity $(params.SEVERITY)"
+          printf "PASSED" > $(results.scan-result.path)
+        fi

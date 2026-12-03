@@ -1,0 +1,82 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: secure-build-pipeline
+  namespace: security-pipeline-lab
+spec:
+  description: Pipeline with integrated security scans and an enforced deployment gate
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL for the sample application
+    - name: git-revision
+      type: string
+      default: main
+    - name: image-to-scan
+      type: string
+      description: Reference of the image to scan with Trivy
+      default: docker.io/library/node:16-alpine
+  workspaces:
+    - name: shared-data
+      description: Shared workspace for pipeline tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+
+    - name: dockerfile-security-lint
+      taskRef:
+        name: dockerfile-lint
+      workspaces:
+        - name: source
+          workspace: shared-data
+      runAfter:
+        - fetch-source
+
+    - name: container-scan
+      taskRef:
+        name: trivy-scanner
+      params:
+        - name: IMAGE
+          value: $(params.image-to-scan)
+        - name: SEVERITY
+          value: "HIGH,CRITICAL"
+      runAfter:
+        - fetch-source
+
+    - name: security-gate
+      taskRef:
+        name: security-policy-check
+      params:
+        - name: dockerfile-result
+          value: $(tasks.dockerfile-security-lint.results.lint-result)
+        - name: container-result
+          value: $(tasks.container-scan.results.scan-result)
+      runAfter:
+        - dockerfile-security-lint
+        - container-scan
+
+    - name: report-deployment-approved
+      taskRef:
+        name: openshift-client
+        kind: ClusterTask
+      params:
+        - name: SCRIPT
+          value: |
+            echo "Security gate decision: $(tasks.security-gate.results.policy-decision)"
+            echo "All checks passed. This step represents where 'oc apply' of the application manifests would run."
+      runAfter:
+        - security-gate
+      when:
+        - input: $(tasks.security-gate.results.policy-decision)
+          operator: in
+          values: ["APPROVED"]
