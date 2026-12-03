@@ -1,0 +1,483 @@
+Lab Material
+Lab 15: Automating Service Discovery in OpenShift
+Objectives
+By the end of this lab, you will be able to:
+
+Configure automatic service discovery mechanisms in OpenShift using labels and selectors
+Implement service discovery automation using Tekton pipelines
+Generate ConfigMaps dynamically from discovered service metadata
+Deploy applications that automatically bind to discovered services via environment variables
+Troubleshoot common service discovery and pipeline failures
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of OpenShift concepts (pods, services, deployments)
+Familiarity with Kubernetes ConfigMaps and environment variables
+Knowledge of YAML syntax and structure
+Understanding of CI/CD pipeline concepts
+Experience with command-line interface operations
+Basic networking concepts (DNS, service endpoints, ClusterIP)
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with OpenShift and all necessary tools installed. Simply click Start Lab to access your environment - no need to build your own VM or install software.
+
+Your lab environment includes:
+
+OpenShift cluster (version 4.12+) with cluster-admin access
+OpenShift Pipelines (Tekton) operator installed
+oc CLI tool configured and logged in
+Verify your environment before starting:
+
+oc version
+oc get pods -n openshift-pipelines
+You should see the Tekton pipelines controller and webhook pods in Running state.
+
+Task 1: Deploy Sample Services and a Discovery Task
+Subtask 1.1: Create the Lab Project and Sample Services
+Create a dedicated project:
+oc new-project service-discovery-lab
+Deploy a sample database service labeled for discovery:
+cat << 'EOF' | oc apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-db
+  namespace: service-discovery-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-db
+  template:
+    metadata:
+      labels:
+        app: postgres-db
+        service-type: database
+    spec:
+      containers:
+      - name: postgres
+        image: registry.redhat.io/rhel8/postgresql-13:latest
+        env:
+        - name: POSTGRESQL_DATABASE
+          value: "appdb"
+        - name: POSTGRESQL_USER
+          value: "appuser"
+        - name: POSTGRESQL_PASSWORD
+          value: "apppass123"
+        ports:
+        - containerPort: 5432
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-service
+  namespace: service-discovery-lab
+  labels:
+    service-type: database
+    discovery-enabled: "true"
+spec:
+  selector:
+    app: postgres-db
+  ports:
+  - port: 5432
+    targetPort: 5432
+  type: ClusterIP
+EOF
+Deploy a sample cache service labeled for discovery:
+cat << 'EOF' | oc apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-cache
+  namespace: service-discovery-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-cache
+  template:
+    metadata:
+      labels:
+        app: redis-cache
+        service-type: cache
+    spec:
+      containers:
+      - name: redis
+        image: registry.redhat.io/rhel8/redis-6:latest
+        env:
+        - name: REDIS_PASSWORD
+          value: "cachepass123"
+        ports:
+        - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+  namespace: service-discovery-lab
+  labels:
+    service-type: cache
+    discovery-enabled: "true"
+spec:
+  selector:
+    app: redis-cache
+  ports:
+  - port: 6379
+    targetPort: 6379
+  type: ClusterIP
+EOF
+Verify both workloads are running:
+oc get pods -n service-discovery-lab
+oc get services -n service-discovery-lab --show-labels
+Deliverable: Both postgres-db and redis-cache pods show Running with 1/1 ready, and oc get services --show-labels shows discovery-enabled=true on both postgres-service and redis-service.
+
+Subtask 1.2: Create a Service Account for Pipeline Operations
+Tekton tasks in this lab need permission to read Services and create ConfigMaps/Secrets in the namespace. Grant only the edit ClusterRole scoped to this namespace via a RoleBinding (not cluster-admin):
+
+cat << 'EOF' | oc apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-service-account
+  namespace: service-discovery-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-service-binding
+  namespace: service-discovery-lab
+subjects:
+- kind: ServiceAccount
+  name: pipeline-service-account
+  namespace: service-discovery-lab
+roleRef:
+  kind: ClusterRole
+  name: edit
+  apiGroup: rbac.authorization.k8s.io
+EOF
+Deliverable: oc get sa pipeline-service-account -n service-discovery-lab returns the service account, and oc get rolebinding pipeline-service-binding -n service-discovery-lab shows it bound to the edit role.
+
+Subtask 1.3: Create the Service Discovery Task
+This Tekton Task uses the oc CLI (already available via the image-registry.openshift-image-registry.svc:5000 internal cli image maintained by Red Hat) to query services labeled discovery-enabled=true and emit their endpoints as a Tekton result.
+
+cat << 'EOF' | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: service-discovery-task
+  namespace: service-discovery-lab
+spec:
+  params:
+  - name: namespace
+    type: string
+    default: "service-discovery-lab"
+  - name: service-label-selector
+    type: string
+    default: "discovery-enabled=true"
+  results:
+  - name: service-endpoints
+    description: Comma-separated list of name:clusterIP:port:type entries
+  steps:
+  - name: discover-services
+    image: registry.redhat.io/openshift4/ose-cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Discovering services in namespace: $(params.namespace)"
+      echo "Using label selector: $(params.service-label-selector)"
+
+      SERVICE_NAMES=$(oc get services -n $(params.namespace) -l $(params.service-label-selector) -o jsonpath='{.items[*].metadata.name}')
+
+      if [ -z "$SERVICE_NAMES" ]; then
+        echo "No services found matching selector $(params.service-label-selector)"
+        printf "" | tee $(results.service-endpoints.path)
+        exit 0
+      fi
+
+      ENDPOINTS=""
+      for service in $SERVICE_NAMES; do
+        SERVICE_TYPE=$(oc get service "$service" -n $(params.namespace) -o jsonpath='{.metadata.labels.service-type}')
+        SERVICE_PORT=$(oc get service "$service" -n $(params.namespace) -o jsonpath='{.spec.ports[0].port}')
+        CLUSTER_IP=$(oc get service "$service" -n $(params.namespace) -o jsonpath='{.spec.clusterIP}')
+
+        ENTRY="${service}:${CLUSTER_IP}:${SERVICE_PORT}:${SERVICE_TYPE}"
+        if [ -z "$ENDPOINTS" ]; then
+          ENDPOINTS="$ENTRY"
+        else
+          ENDPOINTS="$ENDPOINTS,$ENTRY"
+        fi
+      done
+
+      echo "Discovered endpoints: $ENDPOINTS"
+      printf "%s" "$ENDPOINTS" | tee $(results.service-endpoints.path)
+EOF
+Deliverable: oc get task service-discovery-task -n service-discovery-lab shows the task created successfully.
+
+Task 2: Automate ConfigMap Generation and Service Binding with a Pipeline
+Subtask 2.1: Create a Configuration Generation Task
+This task consumes the service-endpoints result and generates a ConfigMap with one HOST/PORT/URL triple per discovered service type.
+
+cat << 'EOF' | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: generate-config-task
+  namespace: service-discovery-lab
+spec:
+  params:
+  - name: service-endpoints
+    type: string
+    description: Comma-separated service endpoints in name:clusterIP:port:type format
+  - name: app-name
+    type: string
+    default: "sample-app"
+  - name: namespace
+    type: string
+    default: "service-discovery-lab"
+  results:
+  - name: config-name
+    description: Name of the generated ConfigMap
+  steps:
+  - name: generate-configmap
+    image: registry.redhat.io/openshift4/ose-cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      CONFIG_NAME="$(params.app-name)-service-config"
+      echo "Generating ConfigMap: $CONFIG_NAME"
+      echo "Service endpoints input: $(params.service-endpoints)"
+
+      cat > /tmp/service-config.yaml << HEADER
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ${CONFIG_NAME}
+        namespace: $(params.namespace)
+        labels:
+          app: $(params.app-name)
+          generated-by: tekton-pipeline
+      data:
+      HEADER
+
+      IFS=',' read -ra ENDPOINTS <<< "$(params.service-endpoints)"
+      for endpoint in "${ENDPOINTS[@]}"; do
+        [ -z "$endpoint" ] && continue
+        IFS=':' read -r SERVICE_NAME SERVICE_IP SERVICE_PORT SERVICE_TYPE <<< "$endpoint"
+        SERVICE_TYPE_UPPER=$(echo "$SERVICE_TYPE" | tr '[:lower:]' '[:upper:]')
+
+        echo "  ${SERVICE_TYPE_UPPER}_SERVICE_HOST: \"${SERVICE_IP}\"" >> /tmp/service-config.yaml
+        echo "  ${SERVICE_TYPE_UPPER}_SERVICE_PORT: \"${SERVICE_PORT}\"" >> /tmp/service-config.yaml
+        echo "  ${SERVICE_TYPE_UPPER}_SERVICE_URL: \"${SERVICE_TYPE}://${SERVICE_IP}:${SERVICE_PORT}\"" >> /tmp/service-config.yaml
+      done
+
+      echo "Generated ConfigMap manifest:"
+      cat /tmp/service-config.yaml
+
+      oc apply -f /tmp/service-config.yaml
+
+      printf "%s" "$CONFIG_NAME" | tee $(results.config-name.path)
+EOF
+Deliverable: oc get task generate-config-task -n service-discovery-lab shows the task created successfully.
+
+Subtask 2.2: Assemble the Pipeline
+Chain the discovery task and the config generation task, passing the discovery result into the second task's parameter:
+
+cat << 'EOF' | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: service-discovery-pipeline
+  namespace: service-discovery-lab
+spec:
+  params:
+  - name: app-name
+    type: string
+    default: "sample-app"
+  - name: target-namespace
+    type: string
+    default: "service-discovery-lab"
+  tasks:
+  - name: discover-services
+    taskRef:
+      name: service-discovery-task
+    params:
+    - name: namespace
+      value: $(params.target-namespace)
+    - name: service-label-selector
+      value: "discovery-enabled=true"
+  - name: generate-configuration
+    taskRef:
+      name: generate-config-task
+    runAfter:
+    - discover-services
+    params:
+    - name: service-endpoints
+      value: $(tasks.discover-services.results.service-endpoints)
+    - name: app-name
+      value: $(params.app-name)
+    - name: namespace
+      value: $(params.target-namespace)
+EOF
+Deliverable: oc get pipeline service-discovery-pipeline -n service-discovery-lab shows the pipeline with two tasks listed under spec.tasks.
+
+Subtask 2.3: Run the Pipeline and Verify the Generated ConfigMap
+Trigger a PipelineRun:
+cat << 'EOF' | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  generateName: service-discovery-run-
+  namespace: service-discovery-lab
+spec:
+  serviceAccountName: pipeline-service-account
+  pipelineRef:
+    name: service-discovery-pipeline
+  params:
+  - name: app-name
+    value: "auto-discovered-app"
+  - name: target-namespace
+    value: "service-discovery-lab"
+EOF
+Find the generated run name and follow its progress:
+oc get pipelineruns -n service-discovery-lab --sort-by=.metadata.creationTimestamp
+
+PIPELINE_RUN=$(oc get pipelineruns -n service-discovery-lab \
+  --sort-by=.metadata.creationTimestamp \
+  -o jsonpath='{.items[-1].metadata.name}')
+
+oc wait --for=condition=Succeeded pipelinerun/$PIPELINE_RUN -n service-discovery-lab --timeout=180s
+oc logs pipelinerun/$PIPELINE_RUN -n service-discovery-lab -f
+Inspect the resulting ConfigMap:
+oc get configmap auto-discovered-app-service-config -n service-discovery-lab -o yaml
+Deliverable: The PipelineRun reaches Succeeded status, and auto-discovered-app-service-config contains six keys: DATABASE_SERVICE_HOST, DATABASE_SERVICE_PORT, DATABASE_SERVICE_URL, CACHE_SERVICE_HOST, CACHE_SERVICE_PORT, and CACHE_SERVICE_URL, populated with the actual ClusterIPs of postgres-service and redis-service.
+
+Subtask 2.4: Deploy an Application That Consumes the Discovered Configuration
+Deploy a small application that loads the generated ConfigMap as environment variables and reports what it can see:
+cat << 'EOF' | oc apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auto-discovered-app
+  namespace: service-discovery-lab
+  labels:
+    app: auto-discovered-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auto-discovered-app
+  template:
+    metadata:
+      labels:
+        app: auto-discovered-app
+    spec:
+      containers:
+      - name: app
+        image: registry.redhat.io/ubi8/ubi-minimal:latest
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          echo "Application started with auto-discovered services"
+          env | grep -E '_SERVICE_(HOST|PORT|URL)' | sort
+          while true; do sleep 3600; done
+        envFrom:
+        - configMapRef:
+            name: auto-discovered-app-service-config
+EOF
+Confirm the application picked up the discovered values:
+oc rollout status deployment/auto-discovered-app -n service-discovery-lab --timeout=120s
+
+APP_POD=$(oc get pods -n service-discovery-lab -l app=auto-discovered-app -o jsonpath='{.items[0].metadata.name}')
+oc logs "$APP_POD" -n service-discovery-lab
+Deliverable: The pod's log output lists DATABASE_SERVICE_HOST, DATABASE_SERVICE_PORT, CACHE_SERVICE_HOST, and CACHE_SERVICE_PORT with real ClusterIP values, confirming the deployment automatically bound to services discovered by the pipeline without any manual configuration.
+
+Subtask 2.5: Test Re-Discovery With a New Service
+Add a third labeled service to prove the pipeline adapts to new services without modification:
+cat << 'EOF' | oc apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: message-queue
+  namespace: service-discovery-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: message-queue
+  template:
+    metadata:
+      labels:
+        app: message-queue
+        service-type: messaging
+    spec:
+      containers:
+      - name: rabbitmq
+        image: registry.redhat.io/amq7/amq-broker:latest
+        ports:
+        - containerPort: 5672
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq-service
+  namespace: service-discovery-lab
+  labels:
+    service-type: messaging
+    discovery-enabled: "true"
+spec:
+  selector:
+    app: message-queue
+  ports:
+  - port: 5672
+    targetPort: 5672
+  type: ClusterIP
+EOF
+Re-run the pipeline with a new app name and confirm the messaging service is picked up:
+cat << 'EOF' | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  generateName: rediscovery-run-
+  namespace: service-discovery-lab
+spec:
+  serviceAccountName: pipeline-service-account
+  pipelineRef:
+    name: service-discovery-pipeline
+  params:
+  - name: app-name
+    value: "rediscovered-app"
+  - name: target-namespace
+    value: "service-discovery-lab"
+EOF
+
+LATEST_RUN=$(oc get pipelineruns -n service-discovery-lab \
+  --sort-by=.metadata.creationTimestamp \
+  -o jsonpath='{.items[-1].metadata.name}')
+
+oc wait --for=condition=Succeeded pipelinerun/$LATEST_RUN -n service-discovery-lab --timeout=180s
+
+oc get configmap rediscovered-app-service-config -n service-discovery-lab -o yaml
+Deliverable: rediscovered-app-service-config now contains nine keys, including MESSAGING_SERVICE_HOST, MESSAGING_SERVICE_PORT, and MESSAGING_SERVICE_URL, proving the pipeline dynamically discovers newly added services with no pipeline code changes.
+
+Expected Outcomes
+A working Tekton pipeline that discovers Kubernetes Services by label and generates a ConfigMap of connection details without manual editing
+A running application deployment that consumes discovered service endpoints purely through envFrom and requires no hardcoded IPs or ports
+Confirmed evidence that adding a new labeled service and re-running the pipeline automatically extends the generated configuration
+Troubleshooting
+Issue 1: Pipeline Tasks Failing Due to Permissions
+Symptom: The PipelineRun fails with a step reporting Forbidden or services is forbidden: User "system:serviceaccount:service-discovery-lab:pipeline-service-account" cannot list resource in its logs.
+
+Diagnostic hint: Run oc auth can-i list services --as=system:serviceaccount:service-discovery-lab:pipeline-service-account -n service-discovery-lab to confirm whether the RoleBinding from Subtask 1.2 is actually applied and scoped to the correct namespace.
+
+Issue 2: Services Not Being Discovered
+Symptom: The service-discovery-task step logs No services found matching selector discovery-enabled=true, and the generated ConfigMap ends up empty even though services are running.
+
+Diagnostic hint: Run oc get services -n service-discovery-lab --show-labels and check for a typo in the label key or value (for example discovery-enabled: true without quotes, which YAML parses as a boolean instead of the string "true" that the label selector expects). Label values are always strings, so discovery-enabled=true only matches services whose label was set as the literal string "true".
+
+Issue 3: Common Pipeline Failures
+Symptom: The PipelineRun stays in Running indefinitely, or a task step exits with a non-zero code and the PipelineRun condition reports Failed.
+
+Diagnostic hint: Run oc describe pipelinerun <name> -n service-discovery-lab to see which task and step failed, then oc logs pipelinerun/<name> -n service-discovery-lab --all-containers for the exact error. Common root causes are: a parameter referenced with the wrong task result name (compare against the results block in the producing task), a missing runAfter causing tasks to execute out of order, or an image pull failure if the cluster cannot reach the configured registry.
+
+Conclusion
+In this lab, you built an end-to-end automated service discovery workflow in OpenShift using labels, Tekton Tasks, and Pipelines. You deployed labeled sample services, created a discovery task that queries the Kubernetes API for services matching a selector, and chained it to a configuration-generation task that produces a ConfigMap consumable by any application through envFrom. You then proved the automation was dynamic by adding a new messaging service and re-running the pipeline without changing any pipeline code, confirming that the discovered configuration expanded automatically. These patterns extend directly to production: the same discovery-task-and-ConfigMap approach can drive database connection strings, feature-flag services, or third-party API endpoints, and can be hardened further by adding Secrets for credentials, scoping the service account's RBAC role more tightly per environment, and triggering the pipeline automatically via a Tekton EventListener whenever new services are created.
