@@ -1,0 +1,20 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-application
+  namespace: tekton-lab-demo
+spec:
+  description: Build application from source
+  workspaces:
+    - name: source
+      description: The workspace containing source code
+  steps:
+    - name: build
+      image: registry.access.redhat.com/ubi8/ubi:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/bin/bash
+        echo "Building application..."
+        echo "Source files:"
+        find . -type f -name "*.txt" -o -name "*.md" -o -name "*.yaml" | head -10
+        echo "Build completed successfully!"

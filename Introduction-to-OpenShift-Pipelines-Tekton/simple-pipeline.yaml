@@ -1,0 +1,51 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: simple-ci-pipeline
+  namespace: tekton-lab-demo
+spec:
+  description: A simple CI pipeline that clones, builds, and greets
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL
+      default: "https://github.com/openshift/pipelines-tutorial.git"
+    - name: git-revision
+      type: string
+      description: Git revision
+      default: "main"
+    - name: greeting-message
+      type: string
+      description: Greeting message
+      default: "Pipeline execution completed"
+  workspaces:
+    - name: shared-workspace
+      description: Shared workspace for pipeline tasks
+  tasks:
+    - name: clone-repository
+      taskRef:
+        name: git-clone-simple
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+    - name: build-app
+      taskRef:
+        name: build-application
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      runAfter:
+        - clone-repository
+    - name: final-greeting
+      taskRef:
+        name: hello-world-task
+      params:
+        - name: greeting
+          value: $(params.greeting-message)
+      runAfter:
+        - build-app

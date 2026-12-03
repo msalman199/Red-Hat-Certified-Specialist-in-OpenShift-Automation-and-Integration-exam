@@ -1,0 +1,29 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone-simple
+  namespace: tekton-lab-demo
+spec:
+  description: Clone a git repository
+  params:
+    - name: url
+      type: string
+      description: Git repository URL
+    - name: revision
+      type: string
+      description: Git revision to checkout
+      default: "main"
+  workspaces:
+    - name: source
+      description: The workspace to clone the source code
+  steps:
+    - name: clone
+      image: registry.access.redhat.com/ubi8/ubi:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/bin/bash
+        yum install -y git
+        git clone $(params.url) .
+        git checkout $(params.revision)
+        echo "Repository cloned successfully"
+        ls -la

@@ -1,0 +1,24 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: conditional-task
+  namespace: tekton-lab-demo
+spec:
+  description: A task that demonstrates conditional execution
+  params:
+    - name: should-succeed
+      type: string
+      description: Whether the task should succeed (true/false)
+      default: "true"
+  steps:
+    - name: conditional-step
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      script: |
+        #!/bin/bash
+        if [ "$(params.should-succeed)" = "true" ]; then
+          echo "Task executed successfully!"
+          exit 0
+        else
+          echo "Task failed as requested"
+          exit 1
+        fi

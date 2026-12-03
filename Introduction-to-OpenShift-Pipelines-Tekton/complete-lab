@@ -1,0 +1,479 @@
+Lab 1: Introduction to OpenShift Pipelines (Tekton)
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Understand the core components of Tekton architecture including Pipeline, Task, PipelineRun, and TaskRun
+Identify the relationships between different Tekton resources
+Deploy and execute a simple CI/CD pipeline using Tekton on OpenShift
+Monitor pipeline execution and troubleshoot common issues
+Apply Tekton concepts to real-world automation scenarios
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML syntax and structure
+Basic knowledge of containerization and Docker concepts
+Understanding of CI/CD pipeline principles
+Experience with command-line interface operations
+Technical Requirements:
+
+Access to an OpenShift cluster with Tekton Pipelines operator installed
+oc (OpenShift CLI) tool configured and authenticated
+tkn (Tekton CLI) tool installed
+Lab Environment Setup
+Good News! Al Nafi provides ready-to-use Linux-based cloud machines with all necessary tools pre-installed. Simply click Start Lab to begin - no need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+OpenShift cluster with Tekton Pipelines operator
+Pre-configured CLI tools (oc and tkn)
+Sample application code and resources
+Task 1: Explore Tekton Architecture Components
+Subtask 1.1: Understanding Tekton Core Components
+Tekton is a Kubernetes-native framework for creating CI/CD pipelines. Let's explore its key components:
+
+Core Components Overview:
+
+Task - A reusable, loosely coupled unit of work that performs a specific function
+Pipeline - A collection of Tasks arranged in a specific execution order
+TaskRun - An instantiation and execution of a Task
+PipelineRun - An instantiation and execution of a Pipeline
+Subtask 1.2: Examine Existing Tekton Resources
+First, let's check what Tekton resources are available in your cluster:
+
+# Check if Tekton Pipelines operator is installed
+oc get pods -n openshift-pipelines
+
+# List available ClusterTasks (pre-built tasks)
+tkn clustertask list
+
+# Check current project/namespace
+oc project
+Create a dedicated namespace for this lab:
+
+# Create a new project for our lab
+oc new-project tekton-lab-demo
+
+# Verify you're in the correct project
+oc project tekton-lab-demo
+Subtask 1.3: Create Your First Task
+Let's create a simple Task that demonstrates basic functionality:
+
+# Create a simple hello-world task
+cat << 'EOF' > hello-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: hello-world-task
+  namespace: tekton-lab-demo
+spec:
+  description: A simple task that says hello
+  params:
+    - name: greeting
+      type: string
+      description: The greeting message
+      default: "Hello World"
+  steps:
+    - name: say-hello
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      command:
+        - /bin/bash
+      args:
+        - -c
+        - echo "$(params.greeting) from Tekton!"
+    - name: show-date
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      command:
+        - /bin/bash
+      args:
+        - -c
+        - echo "Current date and time:" && date
+EOF
+
+# Apply the task to your cluster
+oc apply -f hello-task.yaml
+
+# Verify the task was created
+tkn task list
+Subtask 1.4: Execute a TaskRun
+Now let's create a TaskRun to execute our task:
+
+# Create a TaskRun to execute our hello-world-task
+cat << 'EOF' > hello-taskrun.yaml
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: hello-world-taskrun-1
+  namespace: tekton-lab-demo
+spec:
+  taskRef:
+    name: hello-world-task
+  params:
+    - name: greeting
+      value: "Welcome to OpenShift Pipelines"
+EOF
+
+# Apply the TaskRun
+oc apply -f hello-taskrun.yaml
+
+# Monitor the TaskRun execution
+tkn taskrun logs hello-world-taskrun-1 -f
+
+# Check TaskRun status
+tkn taskrun describe hello-world-taskrun-1
+Task 2: Deploy a Simple Pipeline Using Tekton
+Subtask 2.1: Create Additional Tasks for the Pipeline
+Let's create more tasks to build a meaningful pipeline:
+
+# Create a git-clone task
+cat << 'EOF' > git-clone-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone-simple
+  namespace: tekton-lab-demo
+spec:
+  description: Clone a git repository
+  params:
+    - name: url
+      type: string
+      description: Git repository URL
+    - name: revision
+      type: string
+      description: Git revision to checkout
+      default: "main"
+  workspaces:
+    - name: source
+      description: The workspace to clone the source code
+  steps:
+    - name: clone
+      image: registry.access.redhat.com/ubi8/ubi:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/bin/bash
+        yum install -y git
+        git clone $(params.url) .
+        git checkout $(params.revision)
+        echo "Repository cloned successfully"
+        ls -la
+EOF
+
+# Create a build task
+cat << 'EOF' > build-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-application
+  namespace: tekton-lab-demo
+spec:
+  description: Build application from source
+  workspaces:
+    - name: source
+      description: The workspace containing source code
+  steps:
+    - name: build
+      image: registry.access.redhat.com/ubi8/ubi:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/bin/bash
+        echo "Building application..."
+        echo "Source files:"
+        find . -type f -name "*.txt" -o -name "*.md" -o -name "*.yaml" | head -10
+        echo "Build completed successfully!"
+EOF
+
+# Apply both tasks
+oc apply -f git-clone-task.yaml
+oc apply -f build-task.yaml
+
+# Verify tasks are created
+tkn task list
+Subtask 2.2: Create a Pipeline
+Now let's create a Pipeline that orchestrates our tasks:
+
+# Create a simple CI pipeline
+cat << 'EOF' > simple-pipeline.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: simple-ci-pipeline
+  namespace: tekton-lab-demo
+spec:
+  description: A simple CI pipeline that clones, builds, and greets
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL
+      default: "https://github.com/openshift/pipelines-tutorial.git"
+    - name: git-revision
+      type: string
+      description: Git revision
+      default: "main"
+    - name: greeting-message
+      type: string
+      description: Greeting message
+      default: "Pipeline execution completed"
+  workspaces:
+    - name: shared-workspace
+      description: Shared workspace for pipeline tasks
+  tasks:
+    - name: clone-repository
+      taskRef:
+        name: git-clone-simple
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+    - name: build-app
+      taskRef:
+        name: build-application
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      runAfter:
+        - clone-repository
+    - name: final-greeting
+      taskRef:
+        name: hello-world-task
+      params:
+        - name: greeting
+          value: $(params.greeting-message)
+      runAfter:
+        - build-app
+EOF
+
+# Apply the pipeline
+oc apply -f simple-pipeline.yaml
+
+# Verify pipeline creation
+tkn pipeline list
+tkn pipeline describe simple-ci-pipeline
+Subtask 2.3: Create and Execute a PipelineRun
+Let's create a PipelineRun to execute our pipeline:
+
+# Create a PersistentVolumeClaim for workspace
+cat << 'EOF' > workspace-pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pipeline-workspace-pvc
+  namespace: tekton-lab-demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+
+# Apply the PVC
+oc apply -f workspace-pvc.yaml
+
+# Create a PipelineRun
+cat << 'EOF' > simple-pipelinerun.yaml
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: simple-ci-pipelinerun-1
+  namespace: tekton-lab-demo
+spec:
+  pipelineRef:
+    name: simple-ci-pipeline
+  params:
+    - name: git-url
+      value: "https://github.com/openshift/pipelines-tutorial.git"
+    - name: git-revision
+      value: "main"
+    - name: greeting-message
+      value: "Congratulations! Your first Tekton pipeline executed successfully!"
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+
+# Execute the pipeline
+oc apply -f simple-pipelinerun.yaml
+
+# Monitor pipeline execution
+tkn pipelinerun logs simple-ci-pipelinerun-1 -f
+Subtask 2.4: Monitor and Analyze Pipeline Execution
+Let's examine the pipeline execution in detail:
+
+# Check PipelineRun status
+tkn pipelinerun describe simple-ci-pipelinerun-1
+
+# List all PipelineRuns
+tkn pipelinerun list
+
+# Check individual TaskRuns created by the PipelineRun
+tkn taskrun list
+
+# View detailed logs for specific tasks
+echo "=== Clone Repository Task Logs ==="
+tkn pipelinerun logs simple-ci-pipelinerun-1 -t clone-repository
+
+echo "=== Build Application Task Logs ==="
+tkn pipelinerun logs simple-ci-pipelinerun-1 -t build-app
+
+echo "=== Final Greeting Task Logs ==="
+tkn pipelinerun logs simple-ci-pipelinerun-1 -t final-greeting
+Subtask 2.5: Understanding Resource Relationships
+Let's explore how Tekton resources relate to each other:
+
+# Show all Tekton resources in your namespace
+echo "=== Tasks ==="
+oc get tasks
+
+echo "=== TaskRuns ==="
+oc get taskruns
+
+echo "=== Pipelines ==="
+oc get pipelines
+
+echo "=== PipelineRuns ==="
+oc get pipelineruns
+
+# Show resource relationships
+echo "=== Pipeline Resource Details ==="
+oc describe pipeline simple-ci-pipeline
+
+echo "=== PipelineRun Resource Details ==="
+oc describe pipelinerun simple-ci-pipelinerun-1
+Task 3: Advanced Pipeline Features
+Subtask 3.1: Create a Pipeline with Conditional Execution
+Let's create a more advanced pipeline with conditional logic:
+
+# Create a task that can succeed or fail based on parameter
+cat << 'EOF' > conditional-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: conditional-task
+  namespace: tekton-lab-demo
+spec:
+  description: A task that demonstrates conditional execution
+  params:
+    - name: should-succeed
+      type: string
+      description: Whether the task should succeed (true/false)
+      default: "true"
+  steps:
+    - name: conditional-step
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      script: |
+        #!/bin/bash
+        if [ "$(params.should-succeed)" = "true" ]; then
+          echo "Task executed successfully!"
+          exit 0
+        else
+          echo "Task failed as requested"
+          exit 1
+        fi
+EOF
+
+# Apply the conditional task
+oc apply -f conditional-task.yaml
+Subtask 3.2: Execute Pipeline with Different Parameters
+# Create a successful PipelineRun
+cat << 'EOF' > success-pipelinerun.yaml
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: success-pipeline-run
+  namespace: tekton-lab-demo
+spec:
+  pipelineRef:
+    name: simple-ci-pipeline
+  params:
+    - name: git-url
+      value: "https://github.com/openshift/pipelines-tutorial.git"
+    - name: greeting-message
+      value: "Success case: Pipeline completed successfully!"
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+
+# Execute the successful pipeline
+oc apply -f success-pipelinerun.yaml
+
+# Monitor execution
+tkn pipelinerun logs success-pipeline-run -f
+Troubleshooting Common Issues
+Common Issue 1: Pipeline Stuck in Pending State
+# Check if PVC is bound
+oc get pvc pipeline-workspace-pvc
+
+# Check pod status
+oc get pods | grep pipeline
+
+# Describe problematic pods
+oc describe pod <pod-name>
+Common Issue 2: Task Execution Failures
+# Check TaskRun status
+tkn taskrun list
+
+# Get detailed error information
+tkn taskrun describe <taskrun-name>
+
+# Check pod logs directly
+oc logs <pod-name>
+Common Issue 3: Resource Not Found Errors
+# Verify all required resources exist
+oc get tasks,pipelines,pipelineruns,taskruns
+
+# Check resource names and namespaces
+oc get tasks -o name
+oc get pipelines -o name
+Lab Cleanup
+To clean up resources created during this lab:
+
+# Delete PipelineRuns
+oc delete pipelineruns --all
+
+# Delete TaskRuns
+oc delete taskruns --all
+
+# Delete Pipelines
+oc delete pipelines --all
+
+# Delete Tasks
+oc delete tasks --all
+
+# Delete PVC
+oc delete pvc pipeline-workspace-pvc
+
+# Delete the entire project (optional)
+oc delete project tekton-lab-demo
+Conclusion
+Congratulations! You have successfully completed the Introduction to OpenShift Pipelines (Tekton) lab. Here's what you accomplished:
+
+Key Achievements:
+
+Mastered Tekton Architecture: You explored and understood the core components of Tekton including Tasks, Pipelines, TaskRuns, and PipelineRuns, and how they work together to create powerful CI/CD workflows.
+
+Hands-on Pipeline Creation: You created and executed your first Tekton pipeline, demonstrating the practical application of CI/CD concepts in a cloud-native environment.
+
+Resource Management: You learned how to manage Tekton resources, monitor pipeline execution, and troubleshoot common issues that arise in real-world scenarios.
+
+Advanced Features: You explored conditional execution and parameter passing, which are essential for building flexible and reusable pipeline components.
+
+Why This Matters:
+
+Industry Relevance: Tekton is becoming the standard for Kubernetes-native CI/CD, making these skills highly valuable in modern DevOps environments
+Certification Preparation: This lab directly supports your preparation for the Red Hat Certified Specialist in OpenShift Automation and Integration exam
+Real-world Application: The concepts and techniques you learned can be immediately applied to automate software delivery in production environments
+Foundation Building: You now have the foundational knowledge to build more complex pipelines and integrate with other OpenShift and Kubernetes services
+Next Steps:
+
+Explore more complex pipeline patterns with parallel execution
+Integrate with external systems like image registries and deployment targets
+Learn about Tekton Triggers for event-driven pipeline execution
+Practice with real application codebases and deployment scenarios
+You're now well-equipped to leverage OpenShift Pipelines for automating your software delivery processes and contributing to modern DevOps practices in enterprise environments.
