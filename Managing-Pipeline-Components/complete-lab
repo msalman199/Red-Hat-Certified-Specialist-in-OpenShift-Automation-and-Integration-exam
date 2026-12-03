@@ -1,0 +1,564 @@
+Video
+Lab Material
+Lab 2: Managing Pipeline Components
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the core concepts of Tekton pipeline components
+Create and configure reusable Tekton tasks
+Combine multiple tasks into a comprehensive pipeline
+Deploy and execute pipelines on OpenShift
+Manage pipeline resources and parameters effectively
+Troubleshoot common pipeline execution issues
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML syntax and structure
+Basic knowledge of container technologies
+Understanding of CI/CD pipeline concepts
+Access to command-line interface tools
+Note: Al Nafi provides ready-to-use Linux-based cloud machines with all necessary tools pre-installed. Simply click Start Lab to begin - no need to build your own VM or install additional software.
+
+Lab Environment Setup
+Your cloud machine comes pre-configured with:
+
+OpenShift CLI (oc)
+Tekton CLI (tkn)
+kubectl
+Git
+Text editors (vim, nano)
+Task 1: Define and Create Tekton Tasks
+Subtask 1.1: Understanding Tekton Task Structure
+A Tekton Task defines a series of steps that run sequentially in a container. Each step runs in its own container but shares the same workspace.
+
+Key Components of a Task:
+
+metadata: Name and labels
+spec: Task specification including parameters, workspaces, and steps
+steps: Individual commands that execute in sequence
+Subtask 1.2: Create Your First Tekton Task
+Let's create a simple task that clones a Git repository.
+
+Create a directory for your lab files:
+mkdir -p ~/tekton-lab2
+cd ~/tekton-lab2
+Create the Git clone task:
+cat > git-clone-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This task clones a git repository to a workspace
+  params:
+    - name: url
+      description: Repository URL to clone from
+      type: string
+    - name: revision
+      description: Revision to checkout (branch, tag, sha, ref, etc...)
+      type: string
+      default: "main"
+    - name: subdirectory
+      description: Subdirectory inside the workspace to clone the repo into
+      type: string
+      default: ""
+  workspaces:
+    - name: output
+      description: The git repo will be cloned onto this workspace
+  steps:
+    - name: clone
+      image: registry.redhat.io/ubi8/ubi:latest
+      workingDir: $(workspaces.output.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+        
+        # Install git
+        yum install -y git
+        
+        # Clone the repository
+        CHECKOUT_DIR="$(workspaces.output.path)/$(params.subdirectory)"
+        
+        if [[ "$(params.subdirectory)" != "" ]]; then
+          mkdir -p "${CHECKOUT_DIR}"
+        fi
+        
+        git clone "$(params.url)" "${CHECKOUT_DIR}"
+        cd "${CHECKOUT_DIR}"
+        git checkout "$(params.revision)"
+        
+        echo "Successfully cloned $(params.url) at revision $(params.revision)"
+EOF
+Apply the task to your OpenShift cluster:
+oc apply -f git-clone-task.yaml
+Verify the task was created:
+tkn task list
+Subtask 1.3: Create a Build Task
+Now let's create a task that builds a simple application.
+
+Create the build task:
+cat > build-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-app
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This task builds an application from source code
+  params:
+    - name: build-command
+      description: The build command to execute
+      type: string
+      default: "echo 'No build command specified'"
+    - name: build-args
+      description: Additional build arguments
+      type: string
+      default: ""
+  workspaces:
+    - name: source
+      description: The workspace containing the source code
+  steps:
+    - name: build
+      image: registry.redhat.io/ubi8/nodejs-16:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+        
+        echo "Starting build process..."
+        echo "Build command: $(params.build-command)"
+        echo "Build args: $(params.build-args)"
+        
+        # Execute the build command
+        $(params.build-command) $(params.build-args)
+        
+        echo "Build completed successfully"
+    - name: list-files
+      image: registry.redhat.io/ubi8/ubi:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        echo "Files in workspace after build:"
+        ls -la
+EOF
+Apply the build task:
+oc apply -f build-task.yaml
+Subtask 1.4: Create a Test Task
+Let's create a task for running tests.
+
+Create the test task:
+cat > test-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: run-tests
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This task runs tests on the application
+  params:
+    - name: test-command
+      description: The test command to execute
+      type: string
+      default: "echo 'Running default tests...'"
+    - name: test-args
+      description: Additional test arguments
+      type: string
+      default: ""
+  workspaces:
+    - name: source
+      description: The workspace containing the source code
+  results:
+    - name: test-status
+      description: Status of the test execution
+  steps:
+    - name: run-tests
+      image: registry.redhat.io/ubi8/nodejs-16:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+        
+        echo "Starting test execution..."
+        echo "Test command: $(params.test-command)"
+        echo "Test args: $(params.test-args)"
+        
+        # Execute the test command
+        if $(params.test-command) $(params.test-args); then
+          echo "PASSED" | tee $(results.test-status.path)
+          echo "All tests passed successfully!"
+        else
+          echo "FAILED" | tee $(results.test-status.path)
+          echo "Some tests failed!"
+          exit 1
+        fi
+EOF
+Apply the test task:
+oc apply -f test-task.yaml
+Verify all tasks are created:
+tkn task list
+You should see output similar to:
+
+NAME         DESCRIPTION              AGE
+build-app    This task builds an...   1 minute ago
+git-clone    This task clones a...    3 minutes ago
+run-tests    This task runs tes...    30 seconds ago
+Task 2: Combine Tasks into a Pipeline and Deploy to OpenShift
+Subtask 2.1: Understanding Pipeline Structure
+A Tekton Pipeline defines a series of tasks that run in a specific order. Pipelines can:
+
+Run tasks sequentially or in parallel
+Pass data between tasks using workspaces
+Use parameters to make pipelines reusable
+Handle task dependencies automatically
+Subtask 2.2: Create a Comprehensive Pipeline
+Let's create a pipeline that combines all our tasks.
+
+Create the pipeline definition:
+cat > complete-pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: build-test-pipeline
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This pipeline clones source code, builds the application, and runs tests
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: repo-revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+    - name: build-command
+      type: string
+      description: Command to build the application
+      default: "npm install"
+    - name: test-command
+      type: string
+      description: Command to run tests
+      default: "npm test"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.repo-revision)
+    
+    - name: build-application
+      taskRef:
+        name: build-app
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: build-command
+          value: $(params.build-command)
+    
+    - name: test-application
+      taskRef:
+        name: run-tests
+      runAfter:
+        - build-application
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: test-command
+          value: $(params.test-command)
+  
+  results:
+    - name: test-results
+      description: Results from the test execution
+      value: $(tasks.test-application.results.test-status)
+EOF
+Apply the pipeline:
+oc apply -f complete-pipeline.yaml
+Verify the pipeline was created:
+tkn pipeline list
+Subtask 2.3: Create Pipeline Resources
+Before running the pipeline, we need to create the necessary workspace resources.
+
+Create a Persistent Volume Claim for the workspace:
+cat > pipeline-pvc.yaml << 'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pipeline-workspace-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+Apply the PVC:
+oc apply -f pipeline-pvc.yaml
+Verify the PVC was created:
+oc get pvc
+Subtask 2.4: Execute the Pipeline
+Now let's run our pipeline with a sample repository.
+
+Create a PipelineRun to execute the pipeline:
+cat > pipeline-run.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: build-test-pipeline-run-$(date +%s)
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  pipelineRef:
+    name: build-test-pipeline
+  params:
+    - name: repo-url
+      value: "https://github.com/nodejs/examples.git"
+    - name: repo-revision
+      value: "main"
+    - name: build-command
+      value: "echo 'Building Node.js application...'"
+    - name: test-command
+      value: "echo 'Running application tests...'"
+  workspaces:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+Execute the pipeline:
+oc apply -f pipeline-run.yaml
+Monitor the pipeline execution:
+tkn pipelinerun list
+Watch the pipeline run in real-time:
+# Get the name of your pipeline run
+PIPELINE_RUN_NAME=$(tkn pipelinerun list -o name | head -1 | cut -d'/' -f2)
+
+# Follow the logs
+tkn pipelinerun logs $PIPELINE_RUN_NAME -f
+Subtask 2.5: Verify Pipeline Execution
+Check the status of your pipeline run:
+tkn pipelinerun describe $PIPELINE_RUN_NAME
+View detailed logs for each task:
+# View git-clone task logs
+tkn pipelinerun logs $PIPELINE_RUN_NAME -t fetch-source
+
+# View build task logs
+tkn pipelinerun logs $PIPELINE_RUN_NAME -t build-application
+
+# View test task logs
+tkn pipelinerun logs $PIPELINE_RUN_NAME -t test-application
+Check the pipeline results:
+oc get pipelinerun $PIPELINE_RUN_NAME -o jsonpath='{.status.pipelineResults[*].value}'
+Subtask 2.6: Create a More Advanced Pipeline
+Let's create a pipeline with parallel execution and conditional logic.
+
+Create an advanced pipeline:
+cat > advanced-pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: advanced-build-pipeline
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    Advanced pipeline with parallel tasks and conditional execution
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: repo-revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+    - name: run-security-scan
+      type: string
+      description: Whether to run security scan
+      default: "true"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.repo-revision)
+    
+    # Parallel tasks after source fetch
+    - name: build-application
+      taskRef:
+        name: build-app
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: build-command
+          value: "echo 'Building application in parallel...'"
+    
+    - name: security-scan
+      taskRef:
+        name: run-tests
+      runAfter:
+        - fetch-source
+      when:
+        - input: "$(params.run-security-scan)"
+          operator: in
+          values: ["true"]
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: test-command
+          value: "echo 'Running security scan...'"
+    
+    # Final test after build completes
+    - name: integration-tests
+      taskRef:
+        name: run-tests
+      runAfter:
+        - build-application
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: test-command
+          value: "echo 'Running integration tests...'"
+EOF
+Apply the advanced pipeline:
+oc apply -f advanced-pipeline.yaml
+Run the advanced pipeline:
+cat > advanced-pipeline-run.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: advanced-pipeline-run-$(date +%s)
+spec:
+  pipelineRef:
+    name: advanced-build-pipeline
+  params:
+    - name: repo-url
+      value: "https://github.com/nodejs/examples.git"
+    - name: repo-revision
+      value: "main"
+    - name: run-security-scan
+      value: "true"
+  workspaces:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+Execute the advanced pipeline:
+oc apply -f advanced-pipeline-run.yaml
+Monitor the advanced pipeline:
+# Get the latest pipeline run
+ADVANCED_RUN_NAME=$(tkn pipelinerun list -o name | head -1 | cut -d'/' -f2)
+
+# Follow the execution
+tkn pipelinerun logs $ADVANCED_RUN_NAME -f
+Troubleshooting Common Issues
+Issue 1: Task Not Found Error
+Problem: Pipeline fails with "Task not found" error.
+
+Solution:
+
+# Verify tasks exist in the current namespace
+tkn task list
+
+# If tasks are missing, reapply them
+oc apply -f git-clone-task.yaml
+oc apply -f build-task.yaml
+oc apply -f test-task.yaml
+Issue 2: Workspace Mount Issues
+Problem: Tasks fail due to workspace mounting problems.
+
+Solution:
+
+# Check PVC status
+oc get pvc pipeline-workspace-pvc
+
+# If PVC is pending, check storage class
+oc get storageclass
+
+# Recreate PVC if necessary
+oc delete pvc pipeline-workspace-pvc
+oc apply -f pipeline-pvc.yaml
+Issue 3: Pipeline Run Stuck in Pending
+Problem: PipelineRun remains in pending state.
+
+Solution:
+
+# Check pipeline run status
+tkn pipelinerun describe $PIPELINE_RUN_NAME
+
+# Check for resource constraints
+oc describe nodes
+
+# Check for pending pods
+oc get pods | grep Pending
+Issue 4: Task Step Failures
+Problem: Individual task steps fail during execution.
+
+Solution:
+
+# Get detailed logs for the failing task
+tkn pipelinerun logs $PIPELINE_RUN_NAME -t <task-name>
+
+# Check task definition for syntax errors
+oc get task <task-name> -o yaml
+
+# Verify container images are accessible
+oc run test-pod --image=registry.redhat.io/ubi8/ubi:latest --rm -it -- /bin/bash
+Lab Validation
+To verify your lab completion, run these validation commands:
+
+Check all tasks are created:
+tkn task list | grep -E "(git-clone|build-app|run-tests)"
+Check pipelines are created:
+tkn pipeline list | grep -E "(build-test-pipeline|advanced-build-pipeline)"
+Verify successful pipeline runs:
+tkn pipelinerun list | grep Succeeded
+Check workspace PVC:
+oc get pvc pipeline-workspace-pvc
+Conclusion
+Congratulations! You have successfully completed Lab 2: Managing Pipeline Components. In this lab, you accomplished the following:
+
+Key Achievements:
+
+Created Reusable Tekton Tasks: You built three fundamental tasks (git-clone, build-app, run-tests) that can be reused across multiple pipelines.
+
+Designed Comprehensive Pipelines: You created both basic and advanced pipelines that demonstrate sequential and parallel task execution.
+
+Implemented Workspace Management: You learned how to share data between tasks using persistent workspaces.
+
+Deployed to OpenShift: You successfully deployed and executed pipelines in an OpenShift environment.
+
+Applied Advanced Concepts: You implemented conditional task execution and parallel processing in your pipelines.

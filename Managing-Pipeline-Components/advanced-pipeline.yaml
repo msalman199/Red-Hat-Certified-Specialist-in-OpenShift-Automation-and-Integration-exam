@@ -1,0 +1,78 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: advanced-build-pipeline
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    Advanced pipeline with parallel tasks and conditional execution
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: repo-revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+    - name: run-security-scan
+      type: string
+      description: Whether to run security scan
+      default: "true"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.repo-revision)
+    
+    # Parallel tasks after source fetch
+    - name: build-application
+      taskRef:
+        name: build-app
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: build-command
+          value: "echo 'Building application in parallel...'"
+    
+    - name: security-scan
+      taskRef:
+        name: run-tests
+      runAfter:
+        - fetch-source
+      when:
+        - input: "$(params.run-security-scan)"
+          operator: in
+          values: ["true"]
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: test-command
+          value: "echo 'Running security scan...'"
+    
+    # Final test after build completes
+    - name: integration-tests
+      taskRef:
+        name: run-tests
+      runAfter:
+        - build-application
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: test-command
+          value: "echo 'Running integration tests...'"
