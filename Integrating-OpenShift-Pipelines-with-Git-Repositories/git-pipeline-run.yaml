@@ -1,0 +1,25 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: git-pipeline-run
+  namespace: pipeline-integration
+spec:
+  pipelineRef:
+    name: sample-build-pipeline
+  params:
+    - name: repo-url
+      value: "https://github.com/your-username/sample-app.git"
+    - name: revision
+      value: "main"
+    - name: image-reference
+      value: "image-registry.openshift-image-registry.svc:5000/pipeline-integration/sample-app:$(context.pipelineRun.uid)"
+  workspaces:
+    - name: shared-data
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+  serviceAccountName: pipeline-sa

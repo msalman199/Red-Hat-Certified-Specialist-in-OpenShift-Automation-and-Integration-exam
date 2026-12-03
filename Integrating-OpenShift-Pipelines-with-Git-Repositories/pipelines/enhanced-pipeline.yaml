@@ -1,0 +1,54 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: enhanced-build-pipeline
+  namespace: default
+spec:
+  description: Enhanced pipeline with testing
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: image-reference
+      type: string
+      description: The container image reference to build
+    - name: revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.revision)
+    
+    - name: run-tests
+      taskRef:
+        name: run-tests
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+    
+    - name: build-image
+      taskRef:
+        name: build-app
+      runAfter:
+        - run-tests
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: IMAGE
+          value: $(params.image-reference)

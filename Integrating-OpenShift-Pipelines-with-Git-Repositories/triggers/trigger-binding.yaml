@@ -1,0 +1,13 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: sample-pipeline-binding
+  namespace: default
+spec:
+  params:
+    - name: git-repo-url
+      value: $(body.repository.clone_url)
+    - name: git-revision
+      value: $(body.head_commit.id)
+    - name: image-reference
+      value: "image-registry.openshift-image-registry.svc:5000/default/sample-app:$(body.head_commit.id)"

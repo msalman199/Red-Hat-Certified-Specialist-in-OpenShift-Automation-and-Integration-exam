@@ -1,0 +1,771 @@
+Lab 8: Integrating OpenShift Pipelines with Git Repositories
+Objectives
+By the end of this lab, you will be able to:
+
+Set up and configure Git repositories for storing pipeline configurations
+Create and manage Tekton pipeline resources using GitOps principles
+Integrate Git repositories with OpenShift Pipelines for automated CI/CD workflows
+Implement webhook-based triggers for pipeline execution
+Understand best practices for version controlling pipeline configurations
+Troubleshoot common integration issues between Git and OpenShift Pipelines
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Git version control concepts
+Familiarity with OpenShift Container Platform fundamentals
+Knowledge of YAML syntax and Kubernetes resources
+Experience with command-line interfaces
+Understanding of CI/CD pipeline concepts
+Completion of previous OpenShift Pipelines labs or equivalent experience
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to access your environment - no need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+OpenShift Container Platform 4.12+
+OpenShift Pipelines Operator (Tekton)
+Git client
+oc CLI tool
+tkn CLI tool
+curl and other networking utilities
+Task 1: Create a Git Repository for Storing Pipeline Configurations
+Subtask 1.1: Initialize Local Git Repository
+First, let's create a local directory structure for our pipeline configurations and initialize it as a Git repository.
+
+Create the project directory structure:
+mkdir -p ~/pipeline-configs
+cd ~/pipeline-configs
+
+# Create directory structure for organized pipeline storage
+mkdir -p {pipelines,tasks,triggers,resources,manifests}
+Initialize Git repository:
+git init
+git config user.name "Pipeline Developer"
+git config user.email "developer@example.com"
+Create a README file with project description:
+cat > README.md << 'EOF'
+# OpenShift Pipeline Configurations
+
+This repository contains Tekton pipeline configurations for our CI/CD workflows.
+
+## Directory Structure
+
+- `pipelines/` - Pipeline definitions
+- `tasks/` - Reusable task definitions  
+- `triggers/` - Event triggers and bindings
+- `resources/` - Pipeline resources
+- `manifests/` - Application deployment manifests
+
+## Usage
+
+Apply configurations using:
+```bash
+oc apply -f <directory>/
+EOF
+
+
+### Subtask 1.2: Create Sample Pipeline Configuration Files
+
+1. **Create a basic Task definition**:
+
+```bash
+cat > tasks/git-clone-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone
+  namespace: default
+spec:
+  description: Clone a git repository
+  params:
+    - name: url
+      description: Repository URL to clone from
+      type: string
+    - name: revision
+      description: Revision to checkout (branch, tag, sha, ref, etc...)
+      type: string
+      default: "main"
+    - name: subdirectory
+      description: Subdirectory inside the workspace to clone the repo into
+      type: string
+      default: ""
+  workspaces:
+    - name: output
+      description: The git repo will be cloned onto this workspace
+  steps:
+    - name: clone
+      image: gcr.io/tekton-releases/github.com/tektoncd/pipeline/cmd/git-init:v0.40.2
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        
+        CHECKOUT_DIR="$(workspaces.output.path)/$(params.subdirectory)"
+        
+        /ko-app/git-init \
+          -url="$(params.url)" \
+          -revision="$(params.revision)" \
+          -path="$CHECKOUT_DIR"
+        
+        cd "$CHECKOUT_DIR"
+        RESULT_SHA="$(git rev-parse HEAD)"
+        echo -n "$RESULT_SHA" > "$(results.commit.path)"
+  results:
+    - name: commit
+      description: The precise commit SHA that was fetched by this Task
+EOF
+Create a build Task definition:
+cat > tasks/build-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-app
+  namespace: default
+spec:
+  description: Build application using buildah
+  params:
+    - name: IMAGE
+      description: Reference of the image buildah will produce
+      type: string
+    - name: DOCKERFILE
+      description: Path to the Dockerfile to build
+      type: string
+      default: ./Dockerfile
+    - name: CONTEXT
+      description: Path to the directory to use as context
+      type: string
+      default: .
+  workspaces:
+    - name: source
+      description: Workspace containing the source code
+  steps:
+    - name: build
+      image: quay.io/buildah/stable:v1.28.0
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        set -e
+        
+        buildah --storage-driver=vfs bud \
+          --format=oci \
+          --tls-verify=false \
+          --no-cache \
+          -f $(params.DOCKERFILE) \
+          -t $(params.IMAGE) \
+          $(params.CONTEXT)
+        
+        buildah --storage-driver=vfs push \
+          --tls-verify=false \
+          $(params.IMAGE) \
+          docker://$(params.IMAGE)
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: varlibcontainers
+          mountPath: /var/lib/containers
+  volumes:
+    - name: varlibcontainers
+      emptyDir: {}
+EOF
+Create a Pipeline definition:
+cat > pipelines/sample-pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: sample-build-pipeline
+  namespace: default
+spec:
+  description: Sample pipeline that clones and builds an application
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: image-reference
+      type: string
+      description: The container image reference to build
+    - name: revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.revision)
+    
+    - name: build-image
+      taskRef:
+        name: build-app
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: IMAGE
+          value: $(params.image-reference)
+EOF
+Subtask 1.3: Create Trigger Configuration
+Create TriggerTemplate:
+cat > triggers/trigger-template.yaml << 'EOF'
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: sample-pipeline-template
+  namespace: default
+spec:
+  params:
+    - name: git-repo-url
+      description: The git repository url
+    - name: git-revision
+      description: The git revision
+      default: main
+    - name: image-reference
+      description: The container image to build
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: sample-pipeline-run-
+        namespace: default
+      spec:
+        pipelineRef:
+          name: sample-build-pipeline
+        params:
+          - name: repo-url
+            value: $(tt.params.git-repo-url)
+          - name: revision
+            value: $(tt.params.git-revision)
+          - name: image-reference
+            value: $(tt.params.image-reference)
+        workspaces:
+          - name: shared-data
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 1Gi
+EOF
+Create TriggerBinding:
+cat > triggers/trigger-binding.yaml << 'EOF'
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: sample-pipeline-binding
+  namespace: default
+spec:
+  params:
+    - name: git-repo-url
+      value: $(body.repository.clone_url)
+    - name: git-revision
+      value: $(body.head_commit.id)
+    - name: image-reference
+      value: "image-registry.openshift-image-registry.svc:5000/default/sample-app:$(body.head_commit.id)"
+EOF
+Create EventListener:
+cat > triggers/event-listener.yaml << 'EOF'
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: sample-pipeline-listener
+  namespace: default
+spec:
+  serviceAccountName: pipeline
+  triggers:
+    - name: sample-trigger
+      bindings:
+        - ref: sample-pipeline-binding
+      template:
+        ref: sample-pipeline-template
+      interceptors:
+        - name: "verify-git-payload"
+          ref:
+            name: "git"
+          params:
+            - name: "secretRef"
+              value:
+                secretName: git-webhook-secret
+                secretKey: secretToken
+            - name: "eventTypes"
+              value: ["push"]
+EOF
+Subtask 1.4: Commit Initial Configuration
+Add and commit all files:
+git add .
+git commit -m "Initial pipeline configuration setup
+
+- Added git-clone and build tasks
+- Created sample build pipeline
+- Configured triggers for webhook integration
+- Added project documentation"
+Create .gitignore file:
+cat > .gitignore << 'EOF'
+# Temporary files
+*.tmp
+*.log
+
+# IDE files
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.bak
+*~
+EOF
+
+git add .gitignore
+git commit -m "Add gitignore file"
+Task 2: Integrate the Repository with Tekton Pipelines
+Subtask 2.1: Set Up OpenShift Project and Permissions
+Create a new OpenShift project:
+oc new-project pipeline-integration
+oc project pipeline-integration
+Create service account with proper permissions:
+# Create service account
+oc create serviceaccount pipeline-sa
+
+# Grant necessary permissions
+oc adm policy add-scc-to-user privileged -z pipeline-sa
+oc adm policy add-role-to-user edit -z pipeline-sa
+
+# Create cluster role binding for image registry access
+oc create clusterrolebinding pipeline-sa-image-builder \
+  --clusterrole=system:image-builder \
+  --serviceaccount=pipeline-integration:pipeline-sa
+Create secret for Git webhook:
+# Generate a random secret token
+WEBHOOK_SECRET=$(openssl rand -hex 20)
+echo "Webhook secret: $WEBHOOK_SECRET"
+
+# Create the secret
+oc create secret generic git-webhook-secret \
+  --from-literal=secretToken="$WEBHOOK_SECRET"
+Subtask 2.2: Deploy Pipeline Configurations to OpenShift
+Apply Task definitions:
+cd ~/pipeline-configs
+
+# Apply tasks
+oc apply -f tasks/
+Verify tasks are created:
+oc get tasks
+tkn task list
+Apply Pipeline definition:
+oc apply -f pipelines/
+Verify pipeline is created:
+oc get pipelines
+tkn pipeline list
+Subtask 2.3: Configure Triggers and Webhooks
+Apply trigger configurations:
+oc apply -f triggers/
+Verify trigger resources:
+oc get triggertemplate,triggerbinding,eventlistener
+Expose EventListener service:
+# Create route for webhook endpoint
+oc expose service el-sample-pipeline-listener
+
+# Get the webhook URL
+WEBHOOK_URL=$(oc get route el-sample-pipeline-listener -o jsonpath='{.spec.host}')
+echo "Webhook URL: http://$WEBHOOK_URL"
+Subtask 2.4: Create Sample Application Repository
+Create a sample application:
+mkdir -p ~/sample-app
+cd ~/sample-app
+
+# Initialize Git repository
+git init
+git config user.name "App Developer"
+git config user.email "developer@example.com"
+Create a simple Node.js application:
+cat > package.json << 'EOF'
+{
+  "name": "sample-app",
+  "version": "1.0.0",
+  "description": "Sample application for pipeline testing",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "echo \"No tests specified\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}
+EOF
+Create application server:
+cat > server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 8080;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Sample App!',
+    version: '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+EOF
+Create Dockerfile:
+cat > Dockerfile << 'EOF'
+FROM node:16-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install --only=production
+
+COPY . .
+
+EXPOSE 8080
+
+USER node
+
+CMD ["npm", "start"]
+EOF
+Commit application code:
+git add .
+git commit -m "Initial application setup
+
+- Added Node.js Express server
+- Created Dockerfile for containerization
+- Added package.json with dependencies"
+Subtask 2.5: Test Pipeline Integration
+Manually trigger a pipeline run:
+cd ~/pipeline-configs
+
+# Create a PipelineRun manually for testing
+cat > test-pipeline-run.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: test-pipeline-run
+  namespace: pipeline-integration
+spec:
+  pipelineRef:
+    name: sample-build-pipeline
+  params:
+    - name: repo-url
+      value: "file:///workspace/sample-app"
+    - name: revision
+      value: "main"
+    - name: image-reference
+      value: "image-registry.openshift-image-registry.svc:5000/pipeline-integration/sample-app:latest"
+  workspaces:
+    - name: shared-data
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+  serviceAccountName: pipeline-sa
+EOF
+
+oc apply -f test-pipeline-run.yaml
+Monitor pipeline execution:
+# Watch pipeline run status
+tkn pipelinerun logs test-pipeline-run -f
+
+# Check pipeline run status
+oc get pipelinerun test-pipeline-run
+Verify pipeline completion:
+# List all pipeline runs
+tkn pipelinerun list
+
+# Get detailed status
+oc describe pipelinerun test-pipeline-run
+Subtask 2.6: Set Up Git Repository Integration
+Create a Git server simulation (for testing):
+# Create bare repository for testing
+mkdir -p ~/git-server/sample-app.git
+cd ~/git-server/sample-app.git
+git init --bare
+
+# Add remote to sample app
+cd ~/sample-app
+git remote add origin ~/git-server/sample-app.git
+git push origin main
+Update pipeline to use Git repository:
+cd ~/pipeline-configs
+
+# Create updated pipeline run with Git URL
+cat > git-pipeline-run.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: git-pipeline-run
+  namespace: pipeline-integration
+spec:
+  pipelineRef:
+    name: sample-build-pipeline
+  params:
+    - name: repo-url
+      value: "https://github.com/your-username/sample-app.git"
+    - name: revision
+      value: "main"
+    - name: image-reference
+      value: "image-registry.openshift-image-registry.svc:5000/pipeline-integration/sample-app:$(context.pipelineRun.uid)"
+  workspaces:
+    - name: shared-data
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+  serviceAccountName: pipeline-sa
+EOF
+Test webhook trigger simulation:
+# Simulate webhook payload
+cat > webhook-payload.json << 'EOF'
+{
+  "repository": {
+    "clone_url": "https://github.com/your-username/sample-app.git"
+  },
+  "head_commit": {
+    "id": "abc123def456"
+  }
+}
+EOF
+
+# Test webhook endpoint
+curl -X POST \
+  -H "Content-Type: application/json" \
+  -H "X-Hub-Signature-256: sha256=$(echo -n "$(cat webhook-payload.json)" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | cut -d' ' -f2)" \
+  -d @webhook-payload.json \
+  "http://$WEBHOOK_URL"
+Subtask 2.7: Version Control Pipeline Configurations
+Create versioning strategy:
+cd ~/pipeline-configs
+
+# Create version tags
+git tag -a v1.0.0 -m "Initial pipeline configuration release
+
+Features:
+- Basic git-clone and build tasks
+- Sample build pipeline
+- Webhook trigger integration
+- Documentation and examples"
+
+# Create development branch
+git checkout -b development
+Create pipeline configuration updates:
+# Add test task
+cat > tasks/test-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: run-tests
+  namespace: default
+spec:
+  description: Run application tests
+  workspaces:
+    - name: source
+      description: Workspace containing the source code
+  steps:
+    - name: test
+      image: node:16-alpine
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env sh
+        set -e
+        
+        # Install dependencies
+        npm install
+        
+        # Run tests
+        npm test
+        
+        echo "Tests completed successfully"
+EOF
+Update pipeline with testing:
+cat > pipelines/enhanced-pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: enhanced-build-pipeline
+  namespace: default
+spec:
+  description: Enhanced pipeline with testing
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: image-reference
+      type: string
+      description: The container image reference to build
+    - name: revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.revision)
+    
+    - name: run-tests
+      taskRef:
+        name: run-tests
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+    
+    - name: build-image
+      taskRef:
+        name: build-app
+      runAfter:
+        - run-tests
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: IMAGE
+          value: $(params.image-reference)
+EOF
+Commit and merge changes:
+git add .
+git commit -m "Add testing capabilities to pipeline
+
+- Created run-tests task
+- Enhanced pipeline with test stage
+- Tests run before build stage"
+
+# Merge to main branch
+git checkout main
+git merge development
+
+# Create new version tag
+git tag -a v1.1.0 -m "Enhanced pipeline with testing
+
+New features:
+- Added test task for application testing
+- Enhanced pipeline includes test stage
+- Tests run before build to ensure quality"
+Troubleshooting Common Issues
+Issue 1: Pipeline Run Fails with Permission Errors
+Symptoms: Pipeline runs fail with "permission denied" or "forbidden" errors.
+
+Solution:
+
+# Check service account permissions
+oc describe sa pipeline-sa
+
+# Add missing permissions
+oc adm policy add-scc-to-user privileged -z pipeline-sa
+oc adm policy add-role-to-user edit -z pipeline-sa
+
+# For image registry access
+oc policy add-role-to-user registry-editor pipeline-sa
+Issue 2: Git Clone Task Fails
+Symptoms: Git clone task fails with authentication or network errors.
+
+Solution:
+
+# For private repositories, create Git credentials secret
+oc create secret generic git-credentials \
+  --from-literal=username=your-username \
+  --from-literal=password=your-token
+
+# Link secret to service account
+oc secrets link pipeline-sa git-credentials
+Issue 3: Webhook Not Triggering Pipeline
+Symptoms: Webhook calls don't trigger pipeline runs.
+
+Solution:
+
+# Check EventListener logs
+oc logs -l eventlistener=sample-pipeline-listener
+
+# Verify webhook secret
+oc get secret git-webhook-secret -o yaml
+
+# Test webhook endpoint manually
+curl -X POST -H "Content-Type: application/json" \
+  -d '{"test": "payload"}' \
+  http://$WEBHOOK_URL
+Issue 4: Build Task Fails
+Symptoms: Build task fails with storage or image push errors.
+
+Solution:
+
+# Check storage permissions
+oc get pvc
+
+# Verify image registry access
+oc get imagestream
+
+# Check buildah storage configuration
+oc logs <build-pod-name> -c build
+Best Practices
+Pipeline Configuration Management
+Use semantic versioning for pipeline configurations
+Separate environments with different branches (dev, staging, prod)
+Document changes thoroughly in commit messages
+Test pipeline changes in development environment first
+Security Considerations
+Use service accounts with minimal required permissions
+Store secrets securely using OpenShift secrets
+Validate webhook payloads to prevent unauthorized triggers
+Regularly rotate webhook secrets and access tokens
+Performance Optimization
+Use persistent volumes for workspace data when possible
+Cache dependencies in container images
+Parallel task execution where dependencies allow
+Resource limits to prevent resource exhaustion
+Conclusion
+In this lab, you have successfully:
+
+Created a comprehensive Git repository structure for storing and versioning pipeline configurations
+Integrated Git repositories with OpenShift Pipelines using Tekton resources
+Implemented webhook-based triggers for automated pipeline execution
+Configured proper permissions and security for pipeline operations
+Tested end-to-end pipeline functionality from Git commits to container builds
+Applied version control best practices for pipeline configuration management
+This integration enables GitOps workflows where pipeline configurations are managed as code, providing:
+
+Version control for all pipeline changes
+Collaborative development of CI/CD processes
+Automated deployment of pipeline updates
+Audit trails for configuration changes
+Rollback capabilities for problematic changes
+These skills are essential for implementing enterprise-grade CI/CD solutions and are directly applicable to the Red Hat Certified Specialist in OpenShift Automation and Integration certification. The GitOps approach you've learned represents industry best practices for managing complex deployment pipelines at scale.
+
+Next Steps: Consider exploring advanced topics such as multi-cluster pipeline deployments, advanced trigger conditions, and integration with external systems like Slack or JIRA for comprehensive DevOps workflows.

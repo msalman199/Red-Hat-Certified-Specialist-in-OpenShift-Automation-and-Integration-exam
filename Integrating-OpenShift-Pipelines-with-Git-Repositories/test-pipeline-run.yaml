@@ -1,0 +1,25 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: test-pipeline-run
+  namespace: pipeline-integration
+spec:
+  pipelineRef:
+    name: sample-build-pipeline
+  params:
+    - name: repo-url
+      value: "file:///workspace/sample-app"
+    - name: revision
+      value: "main"
+    - name: image-reference
+      value: "image-registry.openshift-image-registry.svc:5000/pipeline-integration/sample-app:latest"
+  workspaces:
+    - name: shared-data
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+  serviceAccountName: pipeline-sa
