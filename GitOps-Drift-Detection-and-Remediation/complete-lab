@@ -1,0 +1,595 @@
+Lab 7: GitOps Drift Detection and Remediation
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the concept of configuration drift in GitOps environments
+Configure drift detection policies in ArgoCD for OpenShift applications
+Implement automated remediation strategies to maintain desired state
+Monitor and troubleshoot drift detection mechanisms
+Apply best practices for maintaining GitOps compliance in production environments
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes and OpenShift concepts
+Familiarity with Git version control system
+Knowledge of YAML configuration files
+Experience with command-line interface operations
+Completion of previous GitOps labs or equivalent experience
+Understanding of ArgoCD fundamentals and application deployment
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to access your environment - no need to build your own VM or install software.
+
+Your lab environment includes:
+
+OpenShift cluster with GitOps operator installed
+ArgoCD instance configured and running
+Git repository access
+kubectl and oc CLI tools
+Text editors (vim, nano)
+Task 1: Configure Drift Detection for Applications in ArgoCD
+Subtask 1.1: Verify ArgoCD Installation and Access
+First, let's ensure ArgoCD is properly installed and accessible in your OpenShift environment.
+
+Check ArgoCD operator status:
+oc get pods -n openshift-gitops
+Verify ArgoCD server is running:
+oc get route -n openshift-gitops
+Get ArgoCD admin password:
+oc extract secret/openshift-gitops-cluster -n openshift-gitops --to=-
+Access ArgoCD UI (note the route URL from step 2):
+# Get the ArgoCD route URL
+ARGOCD_URL=$(oc get route openshift-gitops-server -n openshift-gitops -o jsonpath='{.spec.host}')
+echo "ArgoCD URL: https://$ARGOCD_URL"
+Subtask 1.2: Create a Sample Application for Drift Testing
+Create a new project for our drift detection lab:
+oc new-project drift-detection-lab
+Create a sample application manifest:
+mkdir -p ~/gitops-drift-lab
+cd ~/gitops-drift-lab
+Create the application YAML file:
+cat > sample-app.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-nginx
+  namespace: drift-detection-lab
+  labels:
+    app: sample-nginx
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sample-nginx
+  template:
+    metadata:
+      labels:
+        app: sample-nginx
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.21
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "250m"
+          limits:
+            memory: "128Mi"
+            cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-nginx-service
+  namespace: drift-detection-lab
+spec:
+  selector:
+    app: sample-nginx
+  ports:
+  - protocol: TCP
+    port: 80
+    targetPort: 80
+  type: ClusterIP
+EOF
+Initialize a Git repository (simulating a GitOps repository):
+git init
+git add sample-app.yaml
+git commit -m "Initial commit: Add sample nginx application"
+Subtask 1.3: Configure ArgoCD Application with Drift Detection
+Create ArgoCD Application manifest with drift detection enabled:
+cat > argocd-application.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: drift-detection-app
+  namespace: openshift-gitops
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: 'file:///home/lab-user/gitops-drift-lab'
+    targetRevision: HEAD
+    path: .
+  destination:
+    server: 'https://kubernetes.default.svc'
+    namespace: drift-detection-lab
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+    - CreateNamespace=true
+    - PrunePropagationPolicy=foreground
+    - PruneLast=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+  revisionHistoryLimit: 3
+EOF
+Apply the ArgoCD application:
+oc apply -f argocd-application.yaml
+Verify the application is created and synced:
+# Check application status
+oc get applications -n openshift-gitops
+
+# Get detailed application information
+oc describe application drift-detection-app -n openshift-gitops
+Subtask 1.4: Configure Advanced Drift Detection Settings
+Create a more sophisticated drift detection configuration:
+cat > advanced-drift-config.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: advanced-drift-app
+  namespace: openshift-gitops
+  annotations:
+    argocd.argoproj.io/compare-options: ServerSideDiff=true
+    argocd.argoproj.io/sync-options: Prune=true
+spec:
+  project: default
+  source:
+    repoURL: 'file:///home/lab-user/gitops-drift-lab'
+    targetRevision: HEAD
+    path: .
+  destination:
+    server: 'https://kubernetes.default.svc'
+    namespace: drift-detection-lab
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+    - ServerSideApply=true
+    - RespectIgnoreDifferences=true
+    managedNamespaceMetadata:
+      labels:
+        managed-by: argocd
+      annotations:
+        drift-detection: enabled
+  ignoreDifferences:
+  - group: apps
+    kind: Deployment
+    jsonPointers:
+    - /spec/template/metadata/annotations/deployment.kubernetes.io~1revision
+  - group: ""
+    kind: Service
+    jsonPointers:
+    - /spec/clusterIP
+    - /spec/clusterIPs
+EOF
+Apply the advanced configuration:
+oc apply -f advanced-drift-config.yaml
+Task 2: Remediate Drift Automatically Through ArgoCD
+Subtask 2.1: Simulate Configuration Drift
+Deploy the initial application:
+oc apply -f sample-app.yaml
+Verify the deployment is running:
+oc get pods -n drift-detection-lab
+oc get deployment sample-nginx -n drift-detection-lab
+Manually modify the deployment to simulate drift:
+# Scale the deployment manually (this creates drift)
+oc scale deployment sample-nginx --replicas=5 -n drift-detection-lab
+
+# Modify resource limits manually
+oc patch deployment sample-nginx -n drift-detection-lab -p='{"spec":{"template":{"spec":{"containers":[{"name":"nginx","resources":{"limits":{"memory":"256Mi","cpu":"1000m"}}}]}}}}'
+Verify the drift has occurred:
+# Check current replica count
+oc get deployment sample-nginx -n drift-detection-lab -o jsonpath='{.spec.replicas}'
+
+# Check current resource limits
+oc get deployment sample-nginx -n drift-detection-lab -o jsonpath='{.spec.template.spec.containers[0].resources.limits}'
+Subtask 2.2: Monitor Drift Detection in ArgoCD
+Check application sync status:
+# Using CLI
+oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.status.sync.status}'
+
+# Get detailed sync information
+oc describe application drift-detection-app -n openshift-gitops
+View drift detection logs:
+# Get ArgoCD application controller logs
+oc logs -n openshift-gitops deployment/openshift-gitops-application-controller | grep drift-detection-app
+
+# Check repo server logs for comparison operations
+oc logs -n openshift-gitops deployment/openshift-gitops-repo-server | grep -i diff
+Create a script to monitor drift continuously:
+cat > monitor-drift.sh << 'EOF'
+#!/bin/bash
+
+echo "Monitoring drift detection for application: drift-detection-app"
+echo "Press Ctrl+C to stop monitoring"
+echo "----------------------------------------"
+
+while true; do
+    SYNC_STATUS=$(oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.status.sync.status}' 2>/dev/null)
+    HEALTH_STATUS=$(oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.status.health.status}' 2>/dev/null)
+    TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
+    
+    echo "[$TIMESTAMP] Sync: $SYNC_STATUS | Health: $HEALTH_STATUS"
+    
+    if [ "$SYNC_STATUS" = "OutOfSync" ]; then
+        echo "  --> DRIFT DETECTED! Application is out of sync"
+        echo "  --> Checking for auto-remediation..."
+    elif [ "$SYNC_STATUS" = "Synced" ]; then
+        echo "  --> Application is in sync"
+    fi
+    
+    sleep 10
+done
+EOF
+
+chmod +x monitor-drift.sh
+Run the monitoring script (in a separate terminal):
+./monitor-drift.sh
+Subtask 2.3: Configure Automatic Remediation
+Update the ArgoCD application with enhanced auto-remediation:
+cat > auto-remediation-config.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: drift-detection-app
+  namespace: openshift-gitops
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: 'file:///home/lab-user/gitops-drift-lab'
+    targetRevision: HEAD
+    path: .
+  destination:
+    server: 'https://kubernetes.default.svc'
+    namespace: drift-detection-lab
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+    - CreateNamespace=true
+    - PrunePropagationPolicy=foreground
+    - PruneLast=true
+    - ApplyOutOfSyncOnly=true
+    - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+  revisionHistoryLimit: 10
+EOF
+Apply the updated configuration:
+oc apply -f auto-remediation-config.yaml
+Force a sync to test remediation:
+# Trigger manual sync
+oc patch application drift-detection-app -n openshift-gitops --type merge -p='{"operation":{"sync":{"revision":"HEAD"}}}'
+Subtask 2.4: Test Automated Drift Remediation
+Create another drift scenario:
+# Add unwanted labels to the deployment
+oc label deployment sample-nginx -n drift-detection-lab unwanted-label=test
+
+# Modify the service type
+oc patch service sample-nginx-service -n drift-detection-lab -p='{"spec":{"type":"NodePort"}}'
+Monitor the automatic remediation:
+# Watch for changes in real-time
+watch -n 5 'echo "=== Deployment Status ===" && oc get deployment sample-nginx -n drift-detection-lab -o wide && echo -e "\n=== Service Status ===" && oc get service sample-nginx-service -n drift-detection-lab -o wide && echo -e "\n=== ArgoCD App Status ===" && oc get application drift-detection-app -n openshift-gitops -o jsonpath="{.status.sync.status}"'
+Create a comprehensive remediation test script:
+cat > test-remediation.sh << 'EOF'
+#!/bin/bash
+
+echo "Testing Automated Drift Remediation"
+echo "==================================="
+
+# Function to check application sync status
+check_sync_status() {
+    local status=$(oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.status.sync.status}' 2>/dev/null)
+    echo "Current sync status: $status"
+    return 0
+}
+
+# Function to introduce drift
+introduce_drift() {
+    echo "Introducing configuration drift..."
+    
+    # Scale deployment
+    oc scale deployment sample-nginx --replicas=4 -n drift-detection-lab
+    
+    # Add unwanted annotation
+    oc annotate deployment sample-nginx -n drift-detection-lab unwanted-annotation=drift-test
+    
+    # Modify resource requests
+    oc patch deployment sample-nginx -n drift-detection-lab -p='{"spec":{"template":{"spec":{"containers":[{"name":"nginx","resources":{"requests":{"memory":"128Mi","cpu":"500m"}}}]}}}}'
+    
+    echo "Drift introduced successfully"
+}
+
+# Function to wait for remediation
+wait_for_remediation() {
+    echo "Waiting for automatic remediation..."
+    local max_wait=120
+    local wait_time=0
+    
+    while [ $wait_time -lt $max_wait ]; do
+        local status=$(oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.status.sync.status}' 2>/dev/null)
+        
+        if [ "$status" = "Synced" ]; then
+            echo "Remediation completed! Application is back in sync."
+            return 0
+        fi
+        
+        echo "Still remediating... (${wait_time}s elapsed)"
+        sleep 10
+        wait_time=$((wait_time + 10))
+    done
+    
+    echo "Remediation timeout reached"
+    return 1
+}
+
+# Function to verify remediation
+verify_remediation() {
+    echo "Verifying remediation results..."
+    
+    # Check replica count
+    local replicas=$(oc get deployment sample-nginx -n drift-detection-lab -o jsonpath='{.spec.replicas}')
+    echo "Current replicas: $replicas (expected: 2)"
+    
+    # Check for unwanted annotation
+    local annotation=$(oc get deployment sample-nginx -n drift-detection-lab -o jsonpath='{.metadata.annotations.unwanted-annotation}' 2>/dev/null)
+    if [ -z "$annotation" ]; then
+        echo "Unwanted annotation removed: ✓"
+    else
+        echo "Unwanted annotation still present: ✗"
+    fi
+    
+    # Check resource requests
+    local memory_request=$(oc get deployment sample-nginx -n drift-detection-lab -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')
+    echo "Current memory request: $memory_request (expected: 64Mi)"
+}
+
+# Main execution
+echo "Step 1: Check initial status"
+check_sync_status
+
+echo -e "\nStep 2: Introduce drift"
+introduce_drift
+
+echo -e "\nStep 3: Wait for automatic remediation"
+wait_for_remediation
+
+echo -e "\nStep 4: Verify remediation"
+verify_remediation
+
+echo -e "\nTest completed!"
+EOF
+
+chmod +x test-remediation.sh
+Execute the remediation test:
+./test-remediation.sh
+Subtask 2.5: Configure Drift Detection Notifications
+Create a webhook configuration for drift notifications:
+cat > drift-notification-config.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-notifications-cm
+  namespace: openshift-gitops
+data:
+  service.webhook.drift-alert: |
+    url: http://webhook-receiver.drift-detection-lab.svc.cluster.local:8080/webhook
+    headers:
+    - name: Content-Type
+      value: application/json
+  template.drift-detected: |
+    webhook:
+      drift-alert:
+        method: POST
+        body: |
+          {
+            "application": "{{.app.metadata.name}}",
+            "status": "{{.app.status.sync.status}}",
+            "message": "Drift detected in application {{.app.metadata.name}}",
+            "timestamp": "{{now}}",
+            "details": {
+              "namespace": "{{.app.spec.destination.namespace}}",
+              "server": "{{.app.spec.destination.server}}",
+              "repo": "{{.app.spec.source.repoURL}}",
+              "path": "{{.app.spec.source.path}}"
+            }
+          }
+  trigger.on-sync-status-unknown: |
+    - when: app.status.sync.status == 'Unknown'
+      send: [drift-detected]
+  trigger.on-out-of-sync: |
+    - when: app.status.sync.status == 'OutOfSync'
+      send: [drift-detected]
+EOF
+Apply the notification configuration:
+oc apply -f drift-notification-config.yaml
+Create a simple webhook receiver for testing:
+cat > webhook-receiver.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webhook-receiver
+  namespace: drift-detection-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: webhook-receiver
+  template:
+    metadata:
+      labels:
+        app: webhook-receiver
+    spec:
+      containers:
+      - name: webhook-receiver
+        image: python:3.9-slim
+        command: ["/bin/sh"]
+        args:
+        - -c
+        - |
+          cat > /app/webhook_server.py << 'PYEOF'
+          from http.server import HTTPServer, BaseHTTPRequestHandler
+          import json
+          import datetime
+          
+          class WebhookHandler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  content_length = int(self.headers['Content-Length'])
+                  post_data = self.rfile.read(content_length)
+                  
+                  try:
+                      data = json.loads(post_data.decode('utf-8'))
+                      timestamp = datetime.datetime.now().isoformat()
+                      print(f"[{timestamp}] Drift Alert Received:")
+                      print(f"  Application: {data.get('application', 'Unknown')}")
+                      print(f"  Status: {data.get('status', 'Unknown')}")
+                      print(f"  Message: {data.get('message', 'No message')}")
+                      print(f"  Details: {json.dumps(data.get('details', {}), indent=2)}")
+                      print("-" * 50)
+                  except Exception as e:
+                      print(f"Error processing webhook: {e}")
+                  
+                  self.send_response(200)
+                  self.send_header('Content-type', 'application/json')
+                  self.end_headers()
+                  self.wfile.write(b'{"status": "received"}')
+          
+          if __name__ == '__main__':
+              server = HTTPServer(('0.0.0.0', 8080), WebhookHandler)
+              print("Webhook receiver started on port 8080")
+              server.serve_forever()
+          PYEOF
+          
+          cd /app && python webhook_server.py
+        ports:
+        - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webhook-receiver
+  namespace: drift-detection-lab
+spec:
+  selector:
+    app: webhook-receiver
+  ports:
+  - protocol: TCP
+    port: 8080
+    targetPort: 8080
+EOF
+Deploy the webhook receiver:
+oc apply -f webhook-receiver.yaml
+Troubleshooting Common Issues
+Issue 1: ArgoCD Application Not Syncing
+Symptoms: Application remains in "OutOfSync" status despite auto-sync being enabled.
+
+Solution:
+
+# Check application events
+oc describe application drift-detection-app -n openshift-gitops
+
+# Check ArgoCD controller logs
+oc logs -n openshift-gitops deployment/openshift-gitops-application-controller --tail=50
+
+# Force refresh and sync
+oc patch application drift-detection-app -n openshift-gitops --type merge -p='{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
+Issue 2: Drift Detection Not Working
+Symptoms: Manual changes to resources are not detected as drift.
+
+Solution:
+
+# Verify sync policy configuration
+oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.spec.syncPolicy}'
+
+# Check if ignoreDifferences is too broad
+oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.spec.ignoreDifferences}'
+
+# Enable server-side diff for better detection
+oc annotate application drift-detection-app -n openshift-gitops argocd.argoproj.io/compare-options=ServerSideDiff=true
+Issue 3: Auto-Remediation Too Aggressive
+Symptoms: ArgoCD keeps reverting legitimate changes or causes resource conflicts.
+
+Solution:
+
+# Adjust sync options to be less aggressive
+cat > gentle-remediation.yaml << 'EOF'
+spec:
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+    - ApplyOutOfSyncOnly=true
+    - RespectIgnoreDifferences=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 5m
+EOF
+
+oc patch application drift-detection-app -n openshift-gitops --type merge --patch-file gentle-remediation.yaml
+Best Practices for Production
+Gradual Rollout: Start with manual sync and gradually enable automation
+Comprehensive Testing: Test drift scenarios in non-production environments
+Monitoring Integration: Integrate with monitoring systems for alerting
+Resource Exclusions: Carefully configure ignoreDifferences for dynamic resources
+Backup Strategy: Maintain backups before enabling aggressive auto-remediation
+Verification Commands
+Use these commands to verify your lab completion:
+
+# Verify ArgoCD application is configured with drift detection
+oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.spec.syncPolicy.automated}'
+
+# Check that auto-remediation is working
+oc get application drift-detection-app -n openshift-gitops -o jsonpath='{.status.sync.status}'
+
+# Verify webhook receiver is running
+oc get pods -n drift-detection-lab -l app=webhook-receiver
+
+# Test drift detection manually
+oc scale deployment sample-nginx --replicas=3 -n drift-detection-lab
+sleep 30
+oc get deployment sample-nginx -n drift-detection-lab -o jsonpath='{.spec.replicas}'
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Configured drift detection in ArgoCD to monitor application state changes automatically
+Implemented automated remediation strategies that maintain desired state without manual intervention
+Tested various drift scenarios including scaling, resource modifications, and configuration changes
+Set up monitoring and notifications to track drift detection events
+Applied best practices for production-ready GitOps drift management
+Why This Matters: Drift detection and automated remediation are critical components of a robust GitOps implementation. They ensure that your applications maintain their desired state even when manual changes occur, reducing operational overhead and improving system reliability. This capability is essential for maintaining compliance, security, and consistency across your OpenShift environments.
+
+The skills you've developed in this lab directly apply to real-world scenarios where configuration drift can cause security vulnerabilities, performance issues, or compliance violations. By implementing these GitOps practices, you're building more resilient and maintainable container platforms that align with modern DevOps and Site Reliability Engineering principles.
