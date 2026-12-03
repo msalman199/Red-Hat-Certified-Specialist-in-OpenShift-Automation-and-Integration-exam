@@ -1,0 +1,17 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: success-pipeline-run
+  namespace: tekton-lab-demo
+spec:
+  pipelineRef:
+    name: simple-ci-pipeline
+  params:
+    - name: git-url
+      value: "https://github.com/openshift/pipelines-tutorial.git"
+    - name: greeting-message
+      value: "Success case: Pipeline completed successfully!"
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc

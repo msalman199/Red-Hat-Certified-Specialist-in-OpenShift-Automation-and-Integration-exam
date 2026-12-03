@@ -1,0 +1,45 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: run-tests
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This task runs tests on the application
+  params:
+    - name: test-command
+      description: The test command to execute
+      type: string
+      default: "echo 'Running default tests...'"
+    - name: test-args
+      description: Additional test arguments
+      type: string
+      default: ""
+  workspaces:
+    - name: source
+      description: The workspace containing the source code
+  results:
+    - name: test-status
+      description: Status of the test execution
+  steps:
+    - name: run-tests
+      image: registry.redhat.io/ubi8/nodejs-16:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+        
+        echo "Starting test execution..."
+        echo "Test command: $(params.test-command)"
+        echo "Test args: $(params.test-args)"
+        
+        # Execute the test command
+        if $(params.test-command) $(params.test-args); then
+          echo "PASSED" | tee $(results.test-status.path)
+          echo "All tests passed successfully!"
+        else
+          echo "FAILED" | tee $(results.test-status.path)
+          echo "Some tests failed!"
+          exit 1
+        fi

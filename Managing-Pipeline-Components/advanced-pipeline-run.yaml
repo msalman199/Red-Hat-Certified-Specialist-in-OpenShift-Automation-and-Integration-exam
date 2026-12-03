@@ -1,0 +1,18 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: advanced-pipeline-run-$(date +%s)
+spec:
+  pipelineRef:
+    name: advanced-build-pipeline
+  params:
+    - name: repo-url
+      value: "https://github.com/nodejs/examples.git"
+    - name: repo-revision
+      value: "main"
+    - name: run-security-scan
+      value: "true"
+  workspaces:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc

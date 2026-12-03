@@ -1,0 +1,27 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: hello-world-task
+  namespace: tekton-lab-demo
+spec:
+  description: A simple task that says hello
+  params:
+    - name: greeting
+      type: string
+      description: The greeting message
+      default: "Hello World"
+  steps:
+    - name: say-hello
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      command:
+        - /bin/bash
+      args:
+        - -c
+        - echo "$(params.greeting) from Tekton!"
+    - name: show-date
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      command:
+        - /bin/bash
+      args:
+        - -c
+        - echo "Current date and time:" && date

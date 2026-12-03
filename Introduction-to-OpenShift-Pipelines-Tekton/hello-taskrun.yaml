@@ -1,0 +1,11 @@
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: hello-world-taskrun-1
+  namespace: tekton-lab-demo
+spec:
+  taskRef:
+    name: hello-world-task
+  params:
+    - name: greeting
+      value: "Welcome to OpenShift Pipelines"

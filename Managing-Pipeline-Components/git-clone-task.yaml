@@ -1,0 +1,47 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: git-clone
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This task clones a git repository to a workspace
+  params:
+    - name: url
+      description: Repository URL to clone from
+      type: string
+    - name: revision
+      description: Revision to checkout (branch, tag, sha, ref, etc...)
+      type: string
+      default: "main"
+    - name: subdirectory
+      description: Subdirectory inside the workspace to clone the repo into
+      type: string
+      default: ""
+  workspaces:
+    - name: output
+      description: The git repo will be cloned onto this workspace
+  steps:
+    - name: clone
+      image: registry.redhat.io/ubi8/ubi:latest
+      workingDir: $(workspaces.output.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+        
+        # Install git
+        yum install -y git
+        
+        # Clone the repository
+        CHECKOUT_DIR="$(workspaces.output.path)/$(params.subdirectory)"
+        
+        if [[ "$(params.subdirectory)" != "" ]]; then
+          mkdir -p "${CHECKOUT_DIR}"
+        fi
+        
+        git clone "$(params.url)" "${CHECKOUT_DIR}"
+        cd "${CHECKOUT_DIR}"
+        git checkout "$(params.revision)"
+        
+        echo "Successfully cloned $(params.url) at revision $(params.revision)"

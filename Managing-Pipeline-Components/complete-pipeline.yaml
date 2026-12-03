@@ -1,0 +1,69 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: build-test-pipeline
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  description: >-
+    This pipeline clones source code, builds the application, and runs tests
+  params:
+    - name: repo-url
+      type: string
+      description: The git repository URL to clone from
+    - name: repo-revision
+      type: string
+      description: The git revision to clone
+      default: "main"
+    - name: build-command
+      type: string
+      description: Command to build the application
+      default: "npm install"
+    - name: test-command
+      type: string
+      description: Command to run tests
+      default: "npm test"
+  workspaces:
+    - name: shared-data
+      description: Workspace shared between tasks
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.repo-revision)
+    
+    - name: build-application
+      taskRef:
+        name: build-app
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: build-command
+          value: $(params.build-command)
+    
+    - name: test-application
+      taskRef:
+        name: run-tests
+      runAfter:
+        - build-application
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: test-command
+          value: $(params.test-command)
+  
+  results:
+    - name: test-results
+      description: Results from the test execution
+      value: $(tasks.test-application.results.test-status)

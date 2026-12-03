@@ -1,0 +1,22 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: build-test-pipeline-run-$(date +%s)
+  labels:
+    app.kubernetes.io/version: "0.1"
+spec:
+  pipelineRef:
+    name: build-test-pipeline
+  params:
+    - name: repo-url
+      value: "https://github.com/nodejs/examples.git"
+    - name: repo-revision
+      value: "main"
+    - name: build-command
+      value: "echo 'Building Node.js application...'"
+    - name: test-command
+      value: "echo 'Running application tests...'"
+  workspaces:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
