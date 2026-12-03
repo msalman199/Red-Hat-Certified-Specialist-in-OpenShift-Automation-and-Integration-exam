@@ -1,0 +1,710 @@
+Lab 6: Managing GitOps Applications with ArgoCD
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the fundamentals of GitOps methodology and ArgoCD architecture
+Install and configure ArgoCD on OpenShift
+Create application definitions in ArgoCD using declarative YAML manifests
+Deploy applications to OpenShift clusters using ArgoCD's GitOps approach
+Monitor application deployment status and health through ArgoCD dashboard
+Sync applications manually and configure automatic synchronization
+Troubleshoot common deployment issues and resolve sync failures
+Implement best practices for GitOps application management
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes and OpenShift concepts
+Familiarity with YAML syntax and Kubernetes manifests
+Knowledge of Git version control system
+Experience with command-line interface operations
+Understanding of containerized applications and deployments
+Basic networking concepts for service exposure
+Lab Environment Setup
+Al Nafi Cloud Machines: This lab uses pre-configured Linux-based cloud machines provided by Al Nafi. Simply click Start Lab to access your environment - no need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+OpenShift cluster with administrative access
+Pre-installed oc (OpenShift CLI) tool
+Git client for repository operations
+Web browser for accessing ArgoCD dashboard
+Task 1: Installing and Configuring ArgoCD
+Subtask 1.1: Create ArgoCD Namespace
+First, we'll create a dedicated namespace for ArgoCD installation.
+
+# Create the argocd namespace
+oc new-project argocd
+
+# Verify namespace creation
+oc get projects | grep argocd
+Subtask 1.2: Install ArgoCD Operator
+Install the ArgoCD operator from the OpenShift OperatorHub.
+
+# Create operator subscription
+cat << EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: argocd-operator
+  namespace: argocd
+spec:
+  channel: stable
+  installPlanApproval: Automatic
+  name: argocd-operator
+  source: community-operators
+  sourceNamespace: openshift-marketplace
+EOF
+Wait for the operator to be installed:
+
+# Check operator installation status
+oc get csv -n argocd
+
+# Wait for the operator to be ready (this may take 2-3 minutes)
+oc wait --for=condition=Succeeded csv -l operators.coreos.com/argocd-operator.argocd -n argocd --timeout=300s
+Subtask 1.3: Deploy ArgoCD Instance
+Create an ArgoCD instance using the operator.
+
+# Create ArgoCD instance
+cat << EOF | oc apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: ArgoCD
+metadata:
+  name: argocd-server
+  namespace: argocd
+spec:
+  server:
+    route:
+      enabled: true
+      tls:
+        termination: edge
+        insecureEdgeTerminationPolicy: Redirect
+  dex:
+    openShiftOAuth: true
+  rbac:
+    defaultPolicy: 'role:readonly'
+    policy: |
+      g, system:cluster-admins, role:admin
+    scopes: '[groups]'
+EOF
+Subtask 1.4: Verify ArgoCD Installation
+Check that all ArgoCD components are running properly.
+
+# Check ArgoCD pods
+oc get pods -n argocd
+
+# Get ArgoCD server route
+oc get route -n argocd
+
+# Wait for all pods to be ready
+oc wait --for=condition=Ready pod -l app.kubernetes.io/name=argocd-server -n argocd --timeout=300s
+Subtask 1.5: Access ArgoCD Dashboard
+Retrieve the ArgoCD server URL and login credentials.
+
+# Get ArgoCD server URL
+ARGOCD_URL=$(oc get route argocd-server-server -n argocd -o jsonpath='{.spec.host}')
+echo "ArgoCD URL: https://$ARGOCD_URL"
+
+# Get admin password
+ARGOCD_PASSWORD=$(oc get secret argocd-server-cluster -n argocd -o jsonpath='{.data.admin\.password}' | base64 -d)
+echo "Admin Password: $ARGOCD_PASSWORD"
+Open your web browser and navigate to the ArgoCD URL. Login with:
+
+Username: admin
+Password: Use the password retrieved above
+Task 2: Preparing Sample Application Repository
+Subtask 2.1: Create Sample Application Manifests
+We'll create a simple web application with Kubernetes manifests for ArgoCD to deploy.
+
+# Create a temporary directory for our application
+mkdir -p ~/gitops-demo-app
+cd ~/gitops-demo-app
+
+# Create application deployment manifest
+cat << EOF > deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-web-app
+  labels:
+    app: demo-web-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: demo-web-app
+  template:
+    metadata:
+      labels:
+        app: demo-web-app
+    spec:
+      containers:
+      - name: web-app
+        image: nginx:1.21
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+EOF
+
+# Create service manifest
+cat << EOF > service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-web-app-service
+  labels:
+    app: demo-web-app
+spec:
+  selector:
+    app: demo-web-app
+  ports:
+  - protocol: TCP
+    port: 80
+    targetPort: 80
+  type: ClusterIP
+EOF
+
+# Create route manifest for OpenShift
+cat << EOF > route.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: demo-web-app-route
+  labels:
+    app: demo-web-app
+spec:
+  to:
+    kind: Service
+    name: demo-web-app-service
+  port:
+    targetPort: 80
+EOF
+Subtask 2.2: Initialize Git Repository
+For this lab, we'll simulate a Git repository by creating the manifests locally. In a real scenario, these would be stored in a Git repository.
+
+# Initialize git repository
+git init
+git add .
+git commit -m "Initial commit: Add demo web application manifests"
+
+# Create a simple index.html for our nginx app
+mkdir -p html
+cat << EOF > html/index.html
+<!DOCTYPE html>
+<html>
+<head>
+    <title>GitOps Demo App</title>
+    <style>
+        body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+        .container { max-width: 600px; margin: 0 auto; }
+        h1 { color: #333; }
+        p { color: #666; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Welcome to GitOps Demo Application</h1>
+        <p>This application is deployed and managed by ArgoCD</p>
+        <p>Version: 1.0</p>
+    </div>
+</body>
+</html>
+EOF
+
+# Update deployment to use custom HTML
+cat << EOF > deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-web-app
+  labels:
+    app: demo-web-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: demo-web-app
+  template:
+    metadata:
+      labels:
+        app: demo-web-app
+    spec:
+      containers:
+      - name: web-app
+        image: nginx:1.21
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+        volumeMounts:
+        - name: html-volume
+          mountPath: /usr/share/nginx/html
+      volumes:
+      - name: html-volume
+        configMap:
+          name: demo-web-app-html
+EOF
+
+# Create ConfigMap for HTML content
+cat << EOF > configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-web-app-html
+  labels:
+    app: demo-web-app
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>GitOps Demo App</title>
+        <style>
+            body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+            .container { max-width: 600px; margin: 0 auto; }
+            h1 { color: #333; }
+            p { color: #666; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>Welcome to GitOps Demo Application</h1>
+            <p>This application is deployed and managed by ArgoCD</p>
+            <p>Version: 1.0</p>
+        </div>
+    </body>
+    </html>
+EOF
+
+git add .
+git commit -m "Add ConfigMap for custom HTML content"
+Task 3: Creating ArgoCD Application Definition
+Subtask 3.1: Create Target Namespace
+Create a namespace where our application will be deployed.
+
+# Create application namespace
+oc new-project demo-app
+
+# Verify namespace creation
+oc get project demo-app
+Subtask 3.2: Create ArgoCD Application via CLI
+Create an ArgoCD application definition using the command line.
+
+# Create ArgoCD application
+cat << EOF | oc apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: demo-web-app
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: file:///tmp/gitops-demo-app
+    targetRevision: HEAD
+    path: .
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: demo-app
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+EOF
+Note: In a production environment, you would use a real Git repository URL instead of a local file path.
+
+Subtask 3.3: Alternative - Create Application via ArgoCD UI
+You can also create the application through the ArgoCD web interface:
+
+Open the ArgoCD dashboard in your browser
+Click + NEW APP button
+Fill in the application details:
+Application Name: demo-web-app
+Project: default
+Sync Policy: Automatic
+Repository URL: Your Git repository URL
+Path: . (root directory)
+Cluster URL: https://kubernetes.default.svc
+Namespace: demo-app
+Click CREATE
+Subtask 3.4: Verify Application Creation
+Check that the ArgoCD application has been created successfully.
+
+# List ArgoCD applications
+oc get applications -n argocd
+
+# Get detailed information about our application
+oc describe application demo-web-app -n argocd
+Task 4: Syncing and Monitoring Application Deployment
+Subtask 4.1: Manual Application Sync
+Since we're using local files, we need to copy our manifests to a location ArgoCD can access and perform a manual sync.
+
+# Create a temporary solution by applying manifests directly
+# In production, ArgoCD would pull from Git repository
+oc apply -f ~/gitops-demo-app/ -n demo-app
+
+# Check deployment status
+oc get pods -n demo-app
+oc get services -n demo-app
+oc get routes -n demo-app
+Subtask 4.2: Monitor Application in ArgoCD Dashboard
+Open the ArgoCD dashboard
+Click on the demo-web-app application
+Observe the application topology and resource status
+Check the sync status and health status
+Subtask 4.3: Verify Application Deployment
+Check that all application components are running correctly.
+
+# Check all resources in the demo-app namespace
+oc get all -n demo-app
+
+# Check pod logs
+oc logs -l app=demo-web-app -n demo-app
+
+# Get application URL
+APP_URL=$(oc get route demo-web-app-route -n demo-app -o jsonpath='{.spec.host}')
+echo "Application URL: http://$APP_URL"
+
+# Test the application
+curl -s http://$APP_URL | grep -i "GitOps Demo"
+Subtask 4.4: Monitor Application Health
+Use ArgoCD CLI to check application status.
+
+# Install ArgoCD CLI (if not already installed)
+curl -sSL -o /tmp/argocd-linux-amd64 https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+sudo install -m 555 /tmp/argocd-linux-amd64 /usr/local/bin/argocd
+
+# Login to ArgoCD CLI
+argocd login $ARGOCD_URL --username admin --password $ARGOCD_PASSWORD --insecure
+
+# Get application status
+argocd app get demo-web-app
+
+# List all applications
+argocd app list
+Task 5: Testing GitOps Workflow
+Subtask 5.1: Update Application Configuration
+Simulate a configuration change by updating the application.
+
+# Navigate to application directory
+cd ~/gitops-demo-app
+
+# Update the HTML content
+cat << EOF > configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-web-app-html
+  labels:
+    app: demo-web-app
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>GitOps Demo App - Updated</title>
+        <style>
+            body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; background-color: #f0f8ff; }
+            .container { max-width: 600px; margin: 0 auto; }
+            h1 { color: #2e8b57; }
+            p { color: #666; }
+            .version { background-color: #90ee90; padding: 10px; border-radius: 5px; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>Welcome to GitOps Demo Application - Updated!</h1>
+            <p>This application is deployed and managed by ArgoCD</p>
+            <div class="version">Version: 2.0 - Now with improved styling!</div>
+        </div>
+    </body>
+    </html>
+EOF
+
+# Increase replica count
+sed -i 's/replicas: 2/replicas: 3/' deployment.yaml
+
+# Commit changes
+git add .
+git commit -m "Update application to version 2.0 with improved styling and increased replicas"
+Subtask 5.2: Apply Updates and Sync
+Apply the updates and sync the application.
+
+# Apply updated manifests
+oc apply -f ~/gitops-demo-app/ -n demo-app
+
+# Force sync in ArgoCD
+argocd app sync demo-web-app
+
+# Check sync status
+argocd app get demo-web-app
+Subtask 5.3: Verify Updates
+Confirm that the updates have been applied successfully.
+
+# Check that we now have 3 replicas
+oc get deployment demo-web-app -n demo-app
+
+# Check pod count
+oc get pods -l app=demo-web-app -n demo-app
+
+# Test the updated application
+curl -s http://$APP_URL | grep -i "Version: 2.0"
+
+# Check ArgoCD application status
+oc get application demo-web-app -n argocd -o jsonpath='{.status.sync.status}'
+Task 6: Implementing Automatic Sync and Self-Healing
+Subtask 6.1: Configure Automatic Sync
+Update the ArgoCD application to enable automatic synchronization.
+
+# Update application with automatic sync
+cat << EOF | oc apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: demo-web-app
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: file:///tmp/gitops-demo-app
+    targetRevision: HEAD
+    path: .
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: demo-app
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+EOF
+Subtask 6.2: Test Self-Healing
+Test the self-healing capability by manually modifying a deployed resource.
+
+# Manually scale down the deployment
+oc scale deployment demo-web-app --replicas=1 -n demo-app
+
+# Check current replica count
+oc get deployment demo-web-app -n demo-app
+
+# Wait a few moments and check if ArgoCD restores the desired state
+sleep 30
+oc get deployment demo-web-app -n demo-app
+
+# Check ArgoCD sync status
+argocd app get demo-web-app
+Subtask 6.3: Monitor Sync History
+View the synchronization history in ArgoCD.
+
+# Get sync history
+argocd app history demo-web-app
+
+# Get detailed sync information
+argocd app get demo-web-app --show-operation
+Task 7: Troubleshooting and Best Practices
+Subtask 7.1: Common Troubleshooting Commands
+Learn essential troubleshooting commands for ArgoCD applications.
+
+# Check application events
+oc get events -n demo-app --sort-by='.lastTimestamp'
+
+# Check ArgoCD application controller logs
+oc logs -l app.kubernetes.io/name=argocd-application-controller -n argocd
+
+# Check ArgoCD server logs
+oc logs -l app.kubernetes.io/name=argocd-server -n argocd
+
+# Get application sync status details
+argocd app get demo-web-app --show-params
+
+# Check for out-of-sync resources
+argocd app diff demo-web-app
+Subtask 7.2: Implement Health Checks
+Add health checks to improve application monitoring.
+
+# Update deployment with health checks
+cat << EOF > deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-web-app
+  labels:
+    app: demo-web-app
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: demo-web-app
+  template:
+    metadata:
+      labels:
+        app: demo-web-app
+    spec:
+      containers:
+      - name: web-app
+        image: nginx:1.21
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+        volumeMounts:
+        - name: html-volume
+          mountPath: /usr/share/nginx/html
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: html-volume
+        configMap:
+          name: demo-web-app-html
+EOF
+
+# Apply the updated deployment
+oc apply -f deployment.yaml -n demo-app
+
+# Commit changes
+git add .
+git commit -m "Add health checks to deployment"
+Subtask 7.3: Set Up Application Monitoring
+Configure monitoring and alerting for the ArgoCD application.
+
+# Check application health status
+argocd app get demo-web-app --show-params | grep -i health
+
+# Monitor resource usage
+oc top pods -n demo-app
+
+# Check application metrics (if Prometheus is available)
+oc get servicemonitor -n demo-app 2>/dev/null || echo "ServiceMonitor not found - Prometheus monitoring not configured"
+Task 8: Cleanup and Resource Management
+Subtask 8.1: Application Cleanup
+Clean up the deployed application and ArgoCD resources.
+
+# Delete the ArgoCD application
+argocd app delete demo-web-app --cascade
+
+# Alternatively, delete via kubectl
+oc delete application demo-web-app -n argocd
+
+# Verify application deletion
+oc get all -n demo-app
+
+# Delete the application namespace
+oc delete project demo-app
+Subtask 8.2: ArgoCD Cleanup (Optional)
+If you want to completely remove ArgoCD from your cluster:
+
+# Delete ArgoCD instance
+oc delete argocd argocd-server -n argocd
+
+# Delete ArgoCD namespace
+oc delete project argocd
+
+# Clean up local files
+rm -rf ~/gitops-demo-app
+Troubleshooting Common Issues
+Issue 1: Application Stuck in Progressing State
+Symptoms: Application shows "Progressing" status for extended periods
+
+Solution:
+
+# Check pod status and events
+oc get pods -n demo-app
+oc describe pods -l app=demo-web-app -n demo-app
+
+# Check resource quotas
+oc describe quota -n demo-app
+
+# Force refresh application
+argocd app get demo-web-app --refresh
+Issue 2: Sync Failures
+Symptoms: Application fails to sync with errors
+
+Solution:
+
+# Check sync operation details
+argocd app get demo-web-app --show-operation
+
+# Check for resource conflicts
+oc get events -n demo-app --field-selector type=Warning
+
+# Manually sync with force option
+argocd app sync demo-web-app --force
+Issue 3: Authentication Issues
+Symptoms: Cannot access ArgoCD dashboard or CLI authentication fails
+
+Solution:
+
+# Reset admin password
+oc patch secret argocd-server-cluster -n argocd -p '{"data":{"admin.password":"'$(echo -n 'newpassword123' | base64)'"}}'
+
+# Restart ArgoCD server
+oc rollout restart deployment argocd-server-server -n argocd
+
+# Get current admin password
+oc get secret argocd-server-cluster -n argocd -o jsonpath='{.data.admin\.password}' | base64 -d
+Best Practices Summary
+Repository Structure: Organize your Git repositories with clear directory structures for different environments
+Security: Use RBAC policies to control access to ArgoCD applications and namespaces
+Monitoring: Implement comprehensive monitoring and alerting for your GitOps pipeline
+Backup: Regularly backup your ArgoCD configuration and application definitions
+Testing: Test changes in development environments before promoting to production
+Documentation: Maintain clear documentation of your GitOps workflows and procedures
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Installed and configured ArgoCD on an OpenShift cluster using the operator-based approach
+Created application definitions using both CLI and UI methods, understanding the declarative nature of GitOps
+Deployed and managed applications through ArgoCD, experiencing the power of automated deployment pipelines
+Monitored application health and sync status using both the ArgoCD dashboard and CLI tools
+Implemented automatic synchronization and self-healing capabilities to ensure desired state maintenance
+Tested GitOps workflows by making configuration changes and observing automated deployments
+Learned troubleshooting techniques for common ArgoCD and deployment issues
+Applied best practices for production-ready GitOps implementations
+This lab demonstrates the power of GitOps methodology in modern application deployment and management. ArgoCD provides a robust platform for implementing continuous deployment practices while maintaining security, auditability, and reliability. The skills you've developed here are directly applicable to enterprise environments and align with Red Hat Certified Specialist in OpenShift Automation and Integration exam objectives.
+
+Key Takeaways:
+
+GitOps enables declarative, version-controlled application management
+ArgoCD provides powerful automation and monitoring capabilities
+Self-healing ensures applications maintain their desired state
+Proper monitoring and troubleshooting are essential for production deployments
+Security and access control are critical components of GitOps implementations
+These capabilities make ArgoCD an essential tool for organizations adopting cloud-native development practices and seeking to improve their deployment reliability and operational efficiency.
