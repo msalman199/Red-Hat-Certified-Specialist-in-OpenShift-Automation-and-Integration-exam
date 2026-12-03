@@ -1,0 +1,406 @@
+Lab: Automating Service Binding in OpenShift with Tekton Pipelines
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the concept of service binding in OpenShift environments
+Configure and use the Service Binding Operator to connect an application to a backing service
+Create a Tekton Task that automates the creation of a ServiceBinding resource
+Verify that binding data (environment variables) is correctly injected into a running application
+Troubleshoot common service binding and Tekton automation issues
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of OpenShift/Kubernetes concepts (Pods, Services, Deployments, Secrets)
+Familiarity with Tekton Pipelines and Tasks
+Understanding of operators and custom resources in OpenShift
+Experience reading and writing YAML
+Basic command-line interface skills
+This lab assumes a pre-configured OpenShift cluster (4.12+) with cluster-admin access, made available through your training environment. The following components must already be installed by your lab environment provider:
+
+OpenShift CLI (oc) and Tekton CLI (tkn) on your workstation
+Tekton Pipelines Operator
+Service Binding Operator
+A PostgreSQL database operator that provides a Cluster custom resource (this lab uses the CloudNativePG operator, API group postgresql.cnpg.io)
+Verify your CLI access before proceeding:
+
+oc whoami
+tkn version
+You should see your logged-in username and a Tekton CLI/client version printed with no errors.
+
+Task 1: Prepare the Namespace and a Bound Service
+Step 1.1: Verify the Service Binding Operator
+Check that the operator and its CRDs are present in the cluster.
+
+oc get csv -n openshift-operators | grep -i service-binding
+oc get crd | grep servicebindings
+Deliverable: The second command must print servicebindings.binding.operators.coreos.com in its output, confirming the operator's API is registered.
+
+Step 1.2: Create a Working Namespace
+oc new-project service-binding-demo
+Deliverable: The command output confirms the project was created and your current context is switched to it. Confirm with:
+
+oc project -q
+Expected output: service-binding-demo
+
+Step 1.3: Deploy a PostgreSQL Cluster to Bind Against
+Create the database cluster manifest and apply it.
+
+cat > postgresql-instance.yaml << 'EOF'
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: demo-postgres
+  namespace: service-binding-demo
+spec:
+  instances: 1
+  bootstrap:
+    initdb:
+      database: sampledb
+      owner: sampleuser
+      secret:
+        name: demo-postgres-credentials
+  storage:
+    size: 1Gi
+EOF
+
+oc apply -f postgresql-instance.yaml
+Wait for the cluster to report readiness:
+
+oc get cluster demo-postgres -w
+Press Ctrl+C once the STATUS column shows Cluster in healthy state.
+
+Deliverable: oc get secrets | grep demo-postgres shows the generated demo-postgres-credentials (or demo-postgres-app) secret used by the binding.
+
+Step 1.4: Deploy the Sample Application
+cat > sample-app.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  namespace: service-binding-demo
+  labels:
+    app: sample-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sample-app
+  template:
+    metadata:
+      labels:
+        app: sample-app
+    spec:
+      containers:
+      - name: sample-app
+        image: quay.io/redhat-developer/sample-node-app:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: PORT
+          value: "8080"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app-service
+  namespace: service-binding-demo
+spec:
+  selector:
+    app: sample-app
+  ports:
+  - port: 8080
+    targetPort: 8080
+  type: ClusterIP
+EOF
+
+oc apply -f sample-app.yaml
+oc rollout status deployment/sample-app --timeout=180s
+Deliverable: oc get pods -l app=sample-app shows one pod in Running state with 1/1 ready containers.
+
+Task 2: Bind the Application to the Database Manually
+Step 2.1: Create a ServiceBinding Resource
+cat > service-binding.yaml << 'EOF'
+apiVersion: binding.operators.coreos.com/v1alpha1
+kind: ServiceBinding
+metadata:
+  name: sample-app-postgres-binding
+  namespace: service-binding-demo
+spec:
+  services:
+  - group: postgresql.cnpg.io
+    version: v1
+    kind: Cluster
+    name: demo-postgres
+  application:
+    name: sample-app
+    group: apps
+    version: v1
+    resource: deployments
+  detectBindingResources: true
+  bindAsFiles: false
+EOF
+
+oc apply -f service-binding.yaml
+Step 2.2: Verify the Binding Reconciled Successfully
+oc wait --for=condition=Ready servicebinding/sample-app-postgres-binding --timeout=120s
+oc get servicebinding sample-app-postgres-binding -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
+Deliverable: Both commands succeed, and the second one prints True.
+
+Step 2.3: Confirm Environment Variable Injection
+The Service Binding Operator patches the Deployment to mount binding data as environment variables (since bindAsFiles: false).
+
+oc rollout status deployment/sample-app --timeout=180s
+oc set env deployment/sample-app --list | grep -i SERVICE_BINDING
+Deliverable: The command lists one or more environment variables prefixed with SERVICE_BINDING_ROOT or values sourced from a Secret named similarly to sample-app-postgres-binding-.... If no output appears, confirm the rollout finished with oc rollout status deployment/sample-app and re-run the grep.
+
+Task 3: Automate Service Binding Creation with a Tekton Task
+Manually applying a ServiceBinding works for one-off cases, but CI/CD pipelines need this to be parameterized and repeatable. In this task you build a Tekton Task that creates a ServiceBinding based on parameters, and a second Task that only creates the binding when a condition is met â�� demonstrating a conditional automation pattern used in real pipelines.
+
+Step 3.1: Create a Parameterized Service Binding Task
+cat > service-binding-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: create-service-binding
+  namespace: service-binding-demo
+spec:
+  params:
+  - name: app-name
+    type: string
+    description: Name of the application Deployment to bind
+  - name: service-name
+    type: string
+    description: Name of the postgresql.cnpg.io Cluster to bind to
+  - name: binding-name
+    type: string
+    description: Name of the ServiceBinding resource to create
+  steps:
+  - name: create-binding
+    image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Creating service binding: $(params.binding-name)"
+
+      cat <<INNEREOF | oc apply -f -
+      apiVersion: binding.operators.coreos.com/v1alpha1
+      kind: ServiceBinding
+      metadata:
+        name: $(params.binding-name)
+        namespace: service-binding-demo
+      spec:
+        services:
+        - group: postgresql.cnpg.io
+          version: v1
+          kind: Cluster
+          name: $(params.service-name)
+        application:
+          name: $(params.app-name)
+          group: apps
+          version: v1
+          resource: deployments
+        detectBindingResources: true
+        bindAsFiles: false
+      INNEREOF
+
+      echo "Waiting for service binding to become Ready..."
+      oc wait --for=condition=Ready servicebinding/$(params.binding-name) --timeout=180s
+
+      echo "Service binding $(params.binding-name) created successfully"
+  - name: verify-binding
+    image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Waiting for deployment rollout..."
+      oc rollout status deployment/$(params.app-name) --timeout=180s
+
+      echo "Checking for injected binding environment variables..."
+      ENV_VARS=$(oc set env deployment/$(params.app-name) --list)
+
+      if echo "$ENV_VARS" | grep -qi "SERVICE_BINDING"; then
+        echo "Service binding environment variables successfully injected"
+      else
+        echo "Service binding environment variables not found"
+        exit 1
+      fi
+
+      echo "Service binding verification completed successfully"
+EOF
+
+oc apply -f service-binding-task.yaml
+Note: this Task uses the in-cluster openshift/cli image so it has an authorized oc client without needing external credentials, and it runs under the default pipeline ServiceAccount in the namespace, which must have permission to manage ServiceBinding and Deployment resources (granted by the Service Binding Operator's installation in most training clusters).
+
+Deliverable: tkn task list -n service-binding-demo shows create-service-binding in the list.
+
+Step 3.2: Run the Task Directly with TaskRun
+cat > service-binding-taskrun.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: create-service-binding-run
+  namespace: service-binding-demo
+spec:
+  taskRef:
+    name: create-service-binding
+  params:
+  - name: app-name
+    value: sample-app
+  - name: service-name
+    value: demo-postgres
+  - name: binding-name
+    value: tekton-managed-binding
+EOF
+
+oc apply -f service-binding-taskrun.yaml
+tkn taskrun logs create-service-binding-run -f -n service-binding-demo
+Deliverable: The log output ends with Service binding verification completed successfully, and the TaskRun reports Succeeded when you run:
+
+tkn taskrun describe create-service-binding-run -n service-binding-demo | grep Succeeded
+Step 3.3: Build a Conditional Binding Task
+Real pipelines often need to bind different services depending on the application's declared type. Create a Task that only creates a PostgreSQL binding when the application type is web or api, and fails fast with a clear message for unsupported types.
+
+cat > conditional-binding-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: conditional-service-binding
+  namespace: service-binding-demo
+spec:
+  params:
+  - name: app-name
+    type: string
+    description: Name of the application Deployment to bind
+  - name: app-type
+    type: string
+    description: "Type of application (web, api, worker)"
+  - name: service-name
+    type: string
+    description: Name of the postgresql.cnpg.io Cluster to bind to
+  - name: binding-name
+    type: string
+    description: Name of the ServiceBinding resource to create
+  steps:
+  - name: conditional-binding
+    image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Requested app type: $(params.app-type)"
+
+      case "$(params.app-type)" in
+        "web"|"api")
+          echo "App type supports a database binding. Proceeding."
+          ;;
+        "worker")
+          echo "Worker applications do not require a database binding in this pipeline. Skipping."
+          exit 0
+          ;;
+        *)
+          echo "Unsupported app type: $(params.app-type)"
+          exit 1
+          ;;
+      esac
+
+      echo "Creating service binding: $(params.binding-name)"
+
+      cat <<INNEREOF | oc apply -f -
+      apiVersion: binding.operators.coreos.com/v1alpha1
+      kind: ServiceBinding
+      metadata:
+        name: $(params.binding-name)
+        namespace: service-binding-demo
+        labels:
+          app-type: $(params.app-type)
+      spec:
+        services:
+        - group: postgresql.cnpg.io
+          version: v1
+          kind: Cluster
+          name: $(params.service-name)
+        application:
+          name: $(params.app-name)
+          group: apps
+          version: v1
+          resource: deployments
+        detectBindingResources: true
+        bindAsFiles: false
+      INNEREOF
+
+      echo "Waiting for service binding to become Ready..."
+      oc wait --for=condition=Ready servicebinding/$(params.binding-name) --timeout=180s
+
+      echo "Conditional service binding $(params.binding-name) created successfully"
+EOF
+
+oc apply -f conditional-binding-task.yaml
+Deliverable: tkn task list -n service-binding-demo now shows both create-service-binding and conditional-service-binding.
+
+Step 3.4: Exercise the Conditional Task Twice
+Run it once with a supported type and once with an unsupported type to confirm both branches behave correctly.
+
+cat > conditional-binding-taskrun-web.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: conditional-binding-run-web
+  namespace: service-binding-demo
+spec:
+  taskRef:
+    name: conditional-service-binding
+  params:
+  - name: app-name
+    value: sample-app
+  - name: app-type
+    value: web
+  - name: service-name
+    value: demo-postgres
+  - name: binding-name
+    value: conditional-web-binding
+EOF
+
+oc apply -f conditional-binding-taskrun-web.yaml
+tkn taskrun logs conditional-binding-run-web -f -n service-binding-demo
+Deliverable: The log ends with Conditional service binding conditional-web-binding created successfully, and oc get servicebinding conditional-web-binding shows the resource exists.
+
+Now run it with an unsupported type to confirm the guard clause works:
+
+cat > conditional-binding-taskrun-invalid.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: conditional-binding-run-invalid
+  namespace: service-binding-demo
+spec:
+  taskRef:
+    name: conditional-service-binding
+  params:
+  - name: app-name
+    value: sample-app
+  - name: app-type
+    value: batch-job
+  - name: service-name
+    value: demo-postgres
+  - name: binding-name
+    value: conditional-invalid-binding
+EOF
+
+oc apply -f conditional-binding-taskrun-invalid.yaml
+tkn taskrun logs conditional-binding-run-invalid -f -n service-binding-demo
+Deliverable: The log shows Unsupported app type: batch-job and the TaskRun's status is Failed when checked with:
+
+tkn taskrun describe conditional-binding-run-invalid -n service-binding-demo | grep -i status
+Expected Outcomes
+A running application whose Deployment was patched by the Service Binding Operator to include database connection details, without any manual editing of the Deployment manifest
+A reusable Tekton Task (create-service-binding) that any pipeline in the namespace can call to bind an application to a PostgreSQL Cluster
+A conditional Tekton Task (conditional-service-binding) that demonstrates branching automation logic, successfully binding supported app types and rejecting unsupported ones
+Troubleshooting
+Symptom: oc wait --for=condition=Ready servicebinding/... times out. Diagnostic hint: run oc describe servicebinding <name> and check the Conditions section for an error message; a common cause is the referenced Cluster or Deployment name not matching an existing resource in the namespace.
+
+Symptom: The TaskRun step fails with a permissions error when calling oc apply from inside the Task. Diagnostic hint: check which ServiceAccount the TaskRun used with oc get taskrun <name> -o jsonpath='{.spec.serviceAccountName}' and confirm that account has a Role/RoleBinding granting create/get/list/watch on servicebindings.binding.operators.coreos.com and deployments.apps in the namespace.
+
+Conclusion
+In this lab you deployed a PostgreSQL Cluster and a sample application in OpenShift, then used the Service Binding Operator to connect them without manually editing Deployment specs or copying credentials by hand. You then codified that same binding logic into a reusable, parameterized Tekton Task, executed it as a TaskRun, and extended it with conditional logic that binds services only for appropriate application types while failing clearly for unsupported ones. These patterns â�� declarative service binding and parameterized, condition-aware Tekton automation â�� are directly applicable to building CI/CD pipelines that provision and wire up application dependencies consistently across environments. As a next step, consider chaining these Tasks into a full Tekton Pipeline with a PipelineRun that deploys an application, conditionally binds it to one or more services, and runs a connectivity test as a single automated workflow.

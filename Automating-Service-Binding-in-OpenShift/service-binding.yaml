@@ -1,0 +1,18 @@
+apiVersion: binding.operators.coreos.com/v1alpha1
+kind: ServiceBinding
+metadata:
+  name: sample-app-postgres-binding
+  namespace: service-binding-demo
+spec:
+  services:
+  - group: postgresql.cnpg.io
+    version: v1
+    kind: Cluster
+    name: demo-postgres
+  application:
+    name: sample-app
+    group: apps
+    version: v1
+    resource: deployments
+  detectBindingResources: true
+  bindAsFiles: false

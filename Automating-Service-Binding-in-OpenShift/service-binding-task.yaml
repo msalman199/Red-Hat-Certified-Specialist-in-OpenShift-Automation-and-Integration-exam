@@ -1,0 +1,70 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: create-service-binding
+  namespace: service-binding-demo
+spec:
+  params:
+  - name: app-name
+    type: string
+    description: Name of the application Deployment to bind
+  - name: service-name
+    type: string
+    description: Name of the postgresql.cnpg.io Cluster to bind to
+  - name: binding-name
+    type: string
+    description: Name of the ServiceBinding resource to create
+  steps:
+  - name: create-binding
+    image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Creating service binding: $(params.binding-name)"
+
+      cat <<INNEREOF | oc apply -f -
+      apiVersion: binding.operators.coreos.com/v1alpha1
+      kind: ServiceBinding
+      metadata:
+        name: $(params.binding-name)
+        namespace: service-binding-demo
+      spec:
+        services:
+        - group: postgresql.cnpg.io
+          version: v1
+          kind: Cluster
+          name: $(params.service-name)
+        application:
+          name: $(params.app-name)
+          group: apps
+          version: v1
+          resource: deployments
+        detectBindingResources: true
+        bindAsFiles: false
+      INNEREOF
+
+      echo "Waiting for service binding to become Ready..."
+      oc wait --for=condition=Ready servicebinding/$(params.binding-name) --timeout=180s
+
+      echo "Service binding $(params.binding-name) created successfully"
+  - name: verify-binding
+    image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Waiting for deployment rollout..."
+      oc rollout status deployment/$(params.app-name) --timeout=180s
+
+      echo "Checking for injected binding environment variables..."
+      ENV_VARS=$(oc set env deployment/$(params.app-name) --list)
+
+      if echo "$ENV_VARS" | grep -qi "SERVICE_BINDING"; then
+        echo "Service binding environment variables successfully injected"
+      else
+        echo "Service binding environment variables not found"
+        exit 1
+      fi
+
+      echo "Service binding verification completed successfully"

@@ -1,0 +1,15 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: demo-postgres
+  namespace: service-binding-demo
+spec:
+  instances: 1
+  bootstrap:
+    initdb:
+      database: sampledb
+      owner: sampleuser
+      secret:
+        name: demo-postgres-credentials
+  storage:
+    size: 1Gi

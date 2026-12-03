@@ -1,0 +1,17 @@
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: conditional-binding-run-web
+  namespace: service-binding-demo
+spec:
+  taskRef:
+    name: conditional-service-binding
+  params:
+  - name: app-name
+    value: sample-app
+  - name: app-type
+    value: web
+  - name: service-name
+    value: demo-postgres
+  - name: binding-name
+    value: conditional-web-binding
