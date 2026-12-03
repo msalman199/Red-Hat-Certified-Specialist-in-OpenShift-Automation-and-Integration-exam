@@ -1,0 +1,28 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cached-build-task
+spec:
+  workspaces:
+    - name: source
+    - name: cache
+      description: Cache workspace for dependencies
+  steps:
+    - name: restore-cache
+      image: alpine:latest
+      script: |
+        #!/bin/sh
+        if [ -d "$(workspaces.cache.path)/dependencies" ]; then
+          echo "Restoring cached dependencies"
+          cp -r $(workspaces.cache.path)/dependencies $(workspaces.source.path)/
+        fi
+    - name: build-with-cache
+      image: python:3.9-slim
+      script: |
+        #!/bin/bash
+        cd $(workspaces.source.path)
+        # Your build logic here
+        
+        # Save dependencies to cache
+        mkdir -p $(workspaces.cache.path)/dependencies
+        # Copy dependencies to cache location

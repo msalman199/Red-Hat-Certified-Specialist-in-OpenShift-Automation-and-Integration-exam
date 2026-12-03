@@ -1,0 +1,10 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: git-pipeline-webhook
+spec:
+  to:
+    kind: Service
+    name: el-git-pipeline-listener
+  port:
+    targetPort: http-listener

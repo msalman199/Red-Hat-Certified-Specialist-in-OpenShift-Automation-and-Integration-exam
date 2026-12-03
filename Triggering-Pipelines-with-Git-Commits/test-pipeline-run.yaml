@@ -1,0 +1,21 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: test-git-pipeline-run
+spec:
+  pipelineRef:
+    name: git-triggered-pipeline
+  params:
+    - name: git-url
+      value: "https://github.com/your-username/sample-repo.git"
+    - name: git-revision
+      value: "main"
+  workspaces:
+    - name: shared-workspace
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi

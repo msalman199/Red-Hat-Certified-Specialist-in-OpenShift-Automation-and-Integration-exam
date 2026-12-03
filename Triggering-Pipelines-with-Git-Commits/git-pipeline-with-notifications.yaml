@@ -1,0 +1,47 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: git-triggered-pipeline-v2
+spec:
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL
+    - name: git-revision
+      type: string
+      description: Git revision to build
+      default: main
+  workspaces:
+    - name: shared-workspace
+      description: Shared workspace for pipeline tasks
+  tasks:
+    - name: build-app
+      taskRef:
+        name: build-app-task
+      params:
+        - name: git-url
+          value: $(params.git-url)
+        - name: git-revision
+          value: $(params.git-revision)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+    - name: notify-success
+      taskRef:
+        name: notify-completion
+      params:
+        - name: pipeline-status
+          value: "SUCCESS"
+        - name: git-revision
+          value: $(params.git-revision)
+      runAfter:
+        - build-app
+  finally:
+    - name: notify-completion
+      taskRef:
+        name: notify-completion
+      params:
+        - name: pipeline-status
+          value: "COMPLETED"
+        - name: git-revision
+          value: $(params.git-revision)

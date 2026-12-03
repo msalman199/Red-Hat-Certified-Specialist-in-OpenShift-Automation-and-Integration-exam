@@ -1,0 +1,19 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-old-runs
+spec:
+  steps:
+    - name: cleanup
+      image: alpine:latest
+      script: |
+        #!/bin/sh
+        echo "Cleaning up old pipeline runs..."
+        
+        # This would typically use kubectl to clean up old resources
+        echo "Cleanup completed"
+        
+        # In a real scenario, you might:
+        # - Delete PipelineRuns older than X days
+        # - Clean up associated PVCs
+        # - Archive logs

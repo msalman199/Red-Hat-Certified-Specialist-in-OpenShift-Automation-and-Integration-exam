@@ -1,0 +1,11 @@
+spec:
+  workspaces:
+    - name: shared-workspace
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 500Mi  # Reduced from 1Gi
+          storageClassName: fast-ssd  # Use faster storage class

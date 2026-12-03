@@ -1,0 +1,55 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-app-task
+spec:
+  params:
+    - name: git-url
+      type: string
+      description: Git repository URL
+    - name: git-revision
+      type: string
+      description: Git revision to build
+      default: main
+  workspaces:
+    - name: source
+      description: Workspace for source code
+  steps:
+    - name: clone-repository
+      image: alpine/git:latest
+      script: |
+        #!/bin/sh
+        echo "Cloning repository: $(params.git-url)"
+        echo "Revision: $(params.git-revision)"
+        
+        cd $(workspaces.source.path)
+        git clone $(params.git-url) .
+        git checkout $(params.git-revision)
+        
+        echo "Repository cloned successfully"
+        ls -la
+        
+    - name: build-application
+      image: python:3.9-slim
+      script: |
+        #!/bin/bash
+        echo "Building application..."
+        cd $(workspaces.source.path)
+        
+        # Run basic syntax check
+        python -m py_compile app.py
+        echo "Python syntax check passed"
+        
+        # Run the application
+        python app.py
+        echo "Application build completed successfully"
+        
+    - name: create-build-info
+      image: alpine:latest
+      script: |
+        #!/bin/sh
+        cd $(workspaces.source.path)
+        echo "Build completed at: $(date)" > build-info.txt
+        echo "Git revision: $(params.git-revision)" >> build-info.txt
+        echo "Repository: $(params.git-url)" >> build-info.txt
+        cat build-info.txt

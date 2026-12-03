@@ -1,0 +1,27 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: notify-completion
+spec:
+  params:
+    - name: pipeline-status
+      type: string
+      description: Status of the pipeline execution
+    - name: git-revision
+      type: string
+      description: Git revision that triggered the pipeline
+  steps:
+    - name: send-notification
+      image: alpine:latest
+      script: |
+        #!/bin/sh
+        echo "==================================="
+        echo "Pipeline Execution Notification"
+        echo "==================================="
+        echo "Status: $(params.pipeline-status)"
+        echo "Git Revision: $(params.git-revision)"
+        echo "Timestamp: $(date)"
+        echo "==================================="
+        
+        # In a real scenario, you might send this to Slack, email, etc.
+        echo "Notification sent successfully"

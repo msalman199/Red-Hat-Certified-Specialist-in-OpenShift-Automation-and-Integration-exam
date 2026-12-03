@@ -1,0 +1,23 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: git-pipeline-listener
+spec:
+  serviceAccountName: pipeline
+  triggers:
+    - name: git-commit-trigger
+      bindings:
+        - ref: git-pipeline-binding
+      template:
+        ref: git-pipeline-template
+      interceptors:
+        - name: "verify-git-payload"
+          ref:
+            name: "github"
+          params:
+            - name: "secretRef"
+              value:
+                secretName: git-webhook-secret
+                secretKey: secretToken
+            - name: "eventTypes"
+              value: ["push"]

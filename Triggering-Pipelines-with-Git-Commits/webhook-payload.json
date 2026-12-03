@@ -1,0 +1,10 @@
+{
+  "repository": {
+    "clone_url": "https://github.com/demo-user/sample-app.git",
+    "name": "sample-app"
+  },
+  "head_commit": {
+    "id": "abc123def456",
+    "message": "Update application code"
+  }
+}
