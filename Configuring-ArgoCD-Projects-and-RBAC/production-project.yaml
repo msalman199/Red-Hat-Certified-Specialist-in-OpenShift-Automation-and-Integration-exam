@@ -1,0 +1,70 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: production
+  namespace: argocd
+spec:
+  description: Production environment project with strict controls
+  
+  sourceRepos:
+  - 'https://github.com/company/production-*'
+  
+  destinations:
+  - namespace: 'prod-*'
+    server: https://kubernetes.default.svc
+  - namespace: production
+    server: https://kubernetes.default.svc
+  
+  # More restrictive cluster resources for production
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  # Sync windows for controlled deployments
+  syncWindows:
+  - kind: allow
+    schedule: '0 9-17 * * 1-5'  # Allow sync only during business hours, weekdays
+    duration: 8h
+    applications:
+    - '*'
+    manualSync: true
+  
+  roles:
+  - name: admin
+    description: Production administrator role
+    policies:
+    - p, proj:production:admin, applications, *, production/*, allow
+    - p, proj:production:admin, repositories, *, *, allow
+    groups:
+    - prod-admins
+    
+  - name: deployer
+    description: Limited deployment role for production
+    policies:
+    - p, proj:production:deployer, applications, get, production/*, allow
+    - p, proj:production:deployer, applications, sync, production/*, allow
+    - p, proj:production:deployer, repositories, get, *, allow
+    groups:
+    - prod-deployers
+    
+  - name: viewer
+    description: Read-only access to production
+    policies:
+    - p, proj:production:viewer, applications, get, production/*, allow
+    groups:
+    - prod-viewers
+    - management

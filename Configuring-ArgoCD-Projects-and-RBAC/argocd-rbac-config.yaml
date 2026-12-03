@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: argocd
+data:
+  policy.default: role:readonly
+  policy.csv: |
+    # Global policies
+    p, role:admin, applications, *, */*, allow
+    p, role:admin, clusters, *, *, allow
+    p, role:admin, repositories, *, *, allow
+    
+    # Development team policies
+    g, dev-team, role:developer
+    p, role:developer, applications, *, development/*, allow
+    p, role:developer, repositories, get, *, allow
+    
+    # Staging team policies  
+    g, staging-deployers, role:staging-deployer
+    p, role:staging-deployer, applications, get, staging/*, allow
+    p, role:staging-deployer, applications, sync, staging/*, allow
+    p, role:staging-deployer, repositories, get, *, allow
+    
+    # Production team policies
+    g, prod-admins, role:prod-admin
+    p, role:prod-admin, applications, *, production/*, allow
+    p, role:prod-admin, repositories, *, *, allow
+    
+    g, prod-deployers, role:prod-deployer
+    p, role:prod-deployer, applications, get, production/*, allow
+    p, role:prod-deployer, applications, sync, production/*, allow
+    
+    # Viewer policies
+    g, viewers, role:readonly
+    p, role:readonly, applications, get, */*, allow
+    p, role:readonly, repositories, get, *, allow
+    
+    # Management access
+    g, management, role:readonly

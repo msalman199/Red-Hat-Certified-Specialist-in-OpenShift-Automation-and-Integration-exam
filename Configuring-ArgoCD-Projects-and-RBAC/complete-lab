@@ -1,0 +1,852 @@
+Lab 11: Configuring ArgoCD Projects and RBAC
+Objectives
+By the end of this lab, you will be able to:
+
+Understand ArgoCD project concepts and their role in multi-tenant environments
+Create and configure ArgoCD projects for different environments (development, staging, production)
+Implement role-based access control (RBAC) to secure ArgoCD access
+Configure user authentication and authorization using local users and groups
+Apply project-specific policies and restrictions
+Validate RBAC configurations and test access controls
+Troubleshoot common ArgoCD project and RBAC issues
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML configuration files
+Knowledge of Git repositories and GitOps principles
+Understanding of role-based access control concepts
+Basic command-line interface experience
+Completed previous ArgoCD installation and basic configuration labs
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides Linux-based cloud machines with all necessary tools pre-installed. Simply click Start Lab to begin - no need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+Ubuntu 20.04 LTS with kubectl pre-installed
+ArgoCD server already deployed and accessible
+Sample Git repositories for testing
+All required CLI tools and utilities
+Task 1: Understanding ArgoCD Projects Architecture
+Subtask 1.1: Explore Current ArgoCD Installation
+First, let's examine the existing ArgoCD installation and understand the default project structure.
+
+Access the ArgoCD CLI and verify installation:
+# Check ArgoCD server status
+kubectl get pods -n argocd
+
+# Get ArgoCD server URL
+kubectl get svc -n argocd argocd-server
+
+# Login to ArgoCD CLI (use admin credentials)
+argocd login localhost:8080 --username admin --password $(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure
+List existing projects:
+# View current projects
+argocd proj list
+
+# Get detailed information about the default project
+argocd proj get default
+Examine the default project configuration:
+# Export default project configuration
+argocd proj get default -o yaml > default-project.yaml
+cat default-project.yaml
+Subtask 1.2: Understand Project Components
+Review the key components of an ArgoCD project:
+
+Source repositories: Git repositories that contain application manifests
+Destinations: Kubernetes clusters and namespaces where applications can be deployed
+Roles: Define permissions for users and groups
+Project policies: Additional restrictions and configurations
+Task 2: Creating Environment-Specific Projects
+Subtask 2.1: Create Development Environment Project
+Create the development project configuration:
+# Create development project YAML file
+cat > dev-project.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: development
+  namespace: argocd
+spec:
+  description: Development environment project
+  
+  # Source repositories allowed for this project
+  sourceRepos:
+  - 'https://github.com/*'
+  - 'https://gitlab.com/*'
+  
+  # Destinations where apps can be deployed
+  destinations:
+  - namespace: 'dev-*'
+    server: https://kubernetes.default.svc
+  - namespace: development
+    server: https://kubernetes.default.svc
+  
+  # Cluster resource whitelist
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRole
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRoleBinding
+  
+  # Namespace resource whitelist
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: ''
+    kind: ServiceAccount
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: extensions
+    kind: Ingress
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  # Project roles
+  roles:
+  - name: developer
+    description: Developer role for development project
+    policies:
+    - p, proj:development:developer, applications, get, development/*, allow
+    - p, proj:development:developer, applications, create, development/*, allow
+    - p, proj:development:developer, applications, update, development/*, allow
+    - p, proj:development:developer, applications, delete, development/*, allow
+    - p, proj:development:developer, applications, sync, development/*, allow
+    - p, proj:development:developer, repositories, get, *, allow
+    groups:
+    - dev-team
+    
+  - name: viewer
+    description: Read-only access to development project
+    policies:
+    - p, proj:development:viewer, applications, get, development/*, allow
+    - p, proj:development:viewer, repositories, get, *, allow
+    groups:
+    - dev-viewers
+EOF
+Apply the development project:
+# Apply the project configuration
+kubectl apply -f dev-project.yaml
+
+# Verify the project was created
+argocd proj list
+
+# Get detailed information about the development project
+argocd proj get development
+Subtask 2.2: Create Staging Environment Project
+Create the staging project configuration:
+cat > staging-project.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: staging
+  namespace: argocd
+spec:
+  description: Staging environment project
+  
+  sourceRepos:
+  - 'https://github.com/company/staging-*'
+  - 'https://github.com/company/shared-*'
+  
+  destinations:
+  - namespace: 'staging-*'
+    server: https://kubernetes.default.svc
+  - namespace: staging
+    server: https://kubernetes.default.svc
+  
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: ''
+    kind: ServiceAccount
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: extensions
+    kind: Ingress
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  roles:
+  - name: deployer
+    description: Deployment role for staging environment
+    policies:
+    - p, proj:staging:deployer, applications, get, staging/*, allow
+    - p, proj:staging:deployer, applications, create, staging/*, allow
+    - p, proj:staging:deployer, applications, update, staging/*, allow
+    - p, proj:staging:deployer, applications, sync, staging/*, allow
+    - p, proj:staging:deployer, repositories, get, *, allow
+    groups:
+    - staging-deployers
+    
+  - name: viewer
+    description: Read-only access to staging project
+    policies:
+    - p, proj:staging:viewer, applications, get, staging/*, allow
+    - p, proj:staging:viewer, repositories, get, *, allow
+    groups:
+    - staging-viewers
+    - qa-team
+EOF
+Apply the staging project:
+kubectl apply -f staging-project.yaml
+argocd proj get staging
+Subtask 2.3: Create Production Environment Project
+Create the production project with strict controls:
+cat > production-project.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: production
+  namespace: argocd
+spec:
+  description: Production environment project with strict controls
+  
+  sourceRepos:
+  - 'https://github.com/company/production-*'
+  
+  destinations:
+  - namespace: 'prod-*'
+    server: https://kubernetes.default.svc
+  - namespace: production
+    server: https://kubernetes.default.svc
+  
+  # More restrictive cluster resources for production
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  # Sync windows for controlled deployments
+  syncWindows:
+  - kind: allow
+    schedule: '0 9-17 * * 1-5'  # Allow sync only during business hours, weekdays
+    duration: 8h
+    applications:
+    - '*'
+    manualSync: true
+  
+  roles:
+  - name: admin
+    description: Production administrator role
+    policies:
+    - p, proj:production:admin, applications, *, production/*, allow
+    - p, proj:production:admin, repositories, *, *, allow
+    groups:
+    - prod-admins
+    
+  - name: deployer
+    description: Limited deployment role for production
+    policies:
+    - p, proj:production:deployer, applications, get, production/*, allow
+    - p, proj:production:deployer, applications, sync, production/*, allow
+    - p, proj:production:deployer, repositories, get, *, allow
+    groups:
+    - prod-deployers
+    
+  - name: viewer
+    description: Read-only access to production
+    policies:
+    - p, proj:production:viewer, applications, get, production/*, allow
+    groups:
+    - prod-viewers
+    - management
+EOF
+Apply the production project:
+kubectl apply -f production-project.yaml
+argocd proj list
+Task 3: Implementing Role-Based Access Control
+Subtask 3.1: Configure ArgoCD RBAC Settings
+Create RBAC configuration:
+# Get current ArgoCD configuration
+kubectl get configmap argocd-rbac-cm -n argocd -o yaml > argocd-rbac-backup.yaml
+
+# Create RBAC configuration
+cat > argocd-rbac-config.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: argocd
+data:
+  policy.default: role:readonly
+  policy.csv: |
+    # Global policies
+    p, role:admin, applications, *, */*, allow
+    p, role:admin, clusters, *, *, allow
+    p, role:admin, repositories, *, *, allow
+    
+    # Development team policies
+    g, dev-team, role:developer
+    p, role:developer, applications, *, development/*, allow
+    p, role:developer, repositories, get, *, allow
+    
+    # Staging team policies  
+    g, staging-deployers, role:staging-deployer
+    p, role:staging-deployer, applications, get, staging/*, allow
+    p, role:staging-deployer, applications, sync, staging/*, allow
+    p, role:staging-deployer, repositories, get, *, allow
+    
+    # Production team policies
+    g, prod-admins, role:prod-admin
+    p, role:prod-admin, applications, *, production/*, allow
+    p, role:prod-admin, repositories, *, *, allow
+    
+    g, prod-deployers, role:prod-deployer
+    p, role:prod-deployer, applications, get, production/*, allow
+    p, role:prod-deployer, applications, sync, production/*, allow
+    
+    # Viewer policies
+    g, viewers, role:readonly
+    p, role:readonly, applications, get, */*, allow
+    p, role:readonly, repositories, get, *, allow
+    
+    # Management access
+    g, management, role:readonly
+EOF
+Apply RBAC configuration:
+kubectl apply -f argocd-rbac-config.yaml
+
+# Restart ArgoCD server to apply changes
+kubectl rollout restart deployment argocd-server -n argocd
+
+# Wait for rollout to complete
+kubectl rollout status deployment argocd-server -n argocd
+Subtask 3.2: Create Local Users for Testing
+Create local users configuration:
+# Create users configuration
+cat > argocd-users-config.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+data:
+  # Local users
+  accounts.developer1: login
+  accounts.staging-user: login
+  accounts.prod-admin: login
+  accounts.viewer1: login
+  
+  # User capabilities
+  accounts.developer1.enabled: "true"
+  accounts.staging-user.enabled: "true"
+  accounts.prod-admin.enabled: "true"
+  accounts.viewer1.enabled: "true"
+EOF
+Apply users configuration:
+kubectl apply -f argocd-users-config.yaml
+
+# Restart ArgoCD server
+kubectl rollout restart deployment argocd-server -n argocd
+kubectl rollout status deployment argocd-server -n argocd
+Set passwords for local users:
+# Set password for developer1
+argocd account update-password --account developer1 --new-password DevPass123!
+
+# Set password for staging-user
+argocd account update-password --account staging-user --new-password StagePass123!
+
+# Set password for prod-admin
+argocd account update-password --account prod-admin --new-password ProdPass123!
+
+# Set password for viewer1
+argocd account update-password --account viewer1 --new-password ViewPass123!
+Subtask 3.3: Assign Users to Groups
+Update RBAC configuration to include user-group mappings:
+cat > argocd-rbac-final.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: argocd
+data:
+  policy.default: role:readonly
+  policy.csv: |
+    # Global admin role
+    p, role:admin, applications, *, */*, allow
+    p, role:admin, clusters, *, *, allow
+    p, role:admin, repositories, *, *, allow
+    p, role:admin, accounts, *, *, allow
+    p, role:admin, projects, *, *, allow
+    
+    # Development policies
+    p, role:developer, applications, *, development/*, allow
+    p, role:developer, repositories, get, *, allow
+    p, role:developer, projects, get, development, allow
+    
+    # Staging policies
+    p, role:staging-deployer, applications, get, staging/*, allow
+    p, role:staging-deployer, applications, sync, staging/*, allow
+    p, role:staging-deployer, repositories, get, *, allow
+    p, role:staging-deployer, projects, get, staging, allow
+    
+    # Production policies
+    p, role:prod-admin, applications, *, production/*, allow
+    p, role:prod-admin, repositories, *, *, allow
+    p, role:prod-admin, projects, get, production, allow
+    
+    p, role:prod-deployer, applications, get, production/*, allow
+    p, role:prod-deployer, applications, sync, production/*, allow
+    p, role:prod-deployer, repositories, get, *, allow
+    p, role:prod-deployer, projects, get, production, allow
+    
+    # Readonly policies
+    p, role:readonly, applications, get, */*, allow
+    p, role:readonly, repositories, get, *, allow
+    p, role:readonly, projects, get, *, allow
+    
+    # User to role mappings
+    g, developer1, role:developer
+    g, staging-user, role:staging-deployer
+    g, prod-admin, role:prod-admin
+    g, viewer1, role:readonly
+    
+    # Group to role mappings
+    g, dev-team, role:developer
+    g, staging-deployers, role:staging-deployer
+    g, prod-admins, role:prod-admin
+    g, prod-deployers, role:prod-deployer
+    g, viewers, role:readonly
+EOF
+Apply the final RBAC configuration:
+kubectl apply -f argocd-rbac-final.yaml
+kubectl rollout restart deployment argocd-server -n argocd
+kubectl rollout status deployment argocd-server -n argocd
+Task 4: Testing RBAC Configuration
+Subtask 4.1: Test Developer Access
+Login as developer and test permissions:
+# Logout current session
+argocd logout
+
+# Login as developer1
+argocd login localhost:8080 --username developer1 --password DevPass123! --insecure
+
+# Test developer permissions
+argocd proj list
+argocd proj get development
+
+# Try to access production project (should be denied)
+argocd proj get production
+Create a test application in development project:
+# Create development namespace
+kubectl create namespace development --dry-run=client -o yaml | kubectl apply -f -
+
+# Create a test application
+argocd app create dev-test-app \
+  --project development \
+  --repo https://github.com/argoproj/argocd-example-apps.git \
+  --path guestbook \
+  --dest-server https://kubernetes.default.svc \
+  --dest-namespace development
+Subtask 4.2: Test Staging User Access
+Login as staging user:
+argocd logout
+argocd login localhost:8080 --username staging-user --password StagePass123! --insecure
+
+# Test staging permissions
+argocd proj get staging
+
+# Try to create application in development (should be denied)
+argocd app create test-app --project development --repo https://github.com/argoproj/argocd-example-apps.git --path guestbook --dest-server https://kubernetes.default.svc --dest-namespace development
+Subtask 4.3: Test Production Admin Access
+Login as production admin:
+argocd logout
+argocd login localhost:8080 --username prod-admin --password ProdPass123! --insecure
+
+# Test production admin permissions
+argocd proj get production
+argocd proj list
+
+# Create production namespace
+kubectl create namespace production --dry-run=client -o yaml | kubectl apply -f -
+
+# Create production application
+argocd app create prod-app \
+  --project production \
+  --repo https://github.com/argoproj/argocd-example-apps.git \
+  --path guestbook \
+  --dest-server https://kubernetes.default.svc \
+  --dest-namespace production
+Subtask 4.4: Test Viewer Access
+Login as viewer:
+argocd logout
+argocd login localhost:8080 --username viewer1 --password ViewPass123! --insecure
+
+# Test viewer permissions (read-only)
+argocd proj list
+argocd app list
+
+# Try to create application (should be denied)
+argocd app create viewer-test --project development --repo https://github.com/argoproj/argocd-example-apps.git --path guestbook --dest-server https://kubernetes.default.svc --dest-namespace development
+Task 5: Advanced Project Configuration
+Subtask 5.1: Configure Project Policies and Restrictions
+Add resource quotas and additional restrictions:
+# Login back as admin
+argocd logout
+argocd login localhost:8080 --username admin --password $(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure
+
+# Update development project with additional restrictions
+cat > dev-project-advanced.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: development
+  namespace: argocd
+spec:
+  description: Development environment project with advanced policies
+  
+  sourceRepos:
+  - 'https://github.com/*'
+  - 'https://gitlab.com/*'
+  
+  destinations:
+  - namespace: 'dev-*'
+    server: https://kubernetes.default.svc
+  - namespace: development
+    server: https://kubernetes.default.svc
+  
+  # Orphaned resources policy
+  orphanedResources:
+    warn: true
+    ignore:
+    - group: ''
+      kind: ConfigMap
+      name: 'kube-*'
+  
+  # Signature keys for verification
+  signatureKeys:
+  - keyID: 4AEE18F83AFDEB23
+  
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRole
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRoleBinding
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: ''
+    kind: ServiceAccount
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: extensions
+    kind: Ingress
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  # Resource blacklist (denied resources)
+  namespaceResourceBlacklist:
+  - group: ''
+    kind: ResourceQuota
+  - group: ''
+    kind: LimitRange
+  
+  roles:
+  - name: developer
+    description: Developer role for development project
+    policies:
+    - p, proj:development:developer, applications, get, development/*, allow
+    - p, proj:development:developer, applications, create, development/*, allow
+    - p, proj:development:developer, applications, update, development/*, allow
+    - p, proj:development:developer, applications, delete, development/*, allow
+    - p, proj:development:developer, applications, sync, development/*, allow
+    - p, proj:development:developer, repositories, get, *, allow
+    groups:
+    - dev-team
+    
+  - name: viewer
+    description: Read-only access to development project
+    policies:
+    - p, proj:development:viewer, applications, get, development/*, allow
+    - p, proj:development:viewer, repositories, get, *, allow
+    groups:
+    - dev-viewers
+EOF
+Apply the advanced configuration:
+kubectl apply -f dev-project-advanced.yaml
+Subtask 5.2: Configure Sync Windows for Production
+Update production project with sync windows:
+cat > production-project-sync-windows.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: production
+  namespace: argocd
+spec:
+  description: Production environment with controlled sync windows
+  
+  sourceRepos:
+  - 'https://github.com/company/production-*'
+  
+  destinations:
+  - namespace: 'prod-*'
+    server: https://kubernetes.default.svc
+  - namespace: production
+    server: https://kubernetes.default.svc
+  
+  # Multiple sync windows for different scenarios
+  syncWindows:
+  # Regular deployment window
+  - kind: allow
+    schedule: '0 9-17 * * 1-5'  # Business hours, weekdays
+    duration: 8h
+    applications:
+    - '*'
+    manualSync: true
+    
+  # Emergency deployment window
+  - kind: allow
+    schedule: '0 0-23 * * 6-7'  # Weekends for emergency deployments
+    duration: 24h
+    applications:
+    - 'emergency-*'
+    manualSync: true
+    
+  # Maintenance window (deny deployments)
+  - kind: deny
+    schedule: '0 2-4 * * 1'  # Monday 2-4 AM maintenance
+    duration: 2h
+    applications:
+    - '*'
+    
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  roles:
+  - name: admin
+    description: Production administrator role
+    policies:
+    - p, proj:production:admin, applications, *, production/*, allow
+    - p, proj:production:admin, repositories, *, *, allow
+    groups:
+    - prod-admins
+    
+  - name: deployer
+    description: Limited deployment role for production
+    policies:
+    - p, proj:production:deployer, applications, get, production/*, allow
+    - p, proj:production:deployer, applications, sync, production/*, allow
+    - p, proj:production:deployer, repositories, get, *, allow
+    groups:
+    - prod-deployers
+    
+  - name: viewer
+    description: Read-only access to production
+    policies:
+    - p, proj:production:viewer, applications, get, production/*, allow
+    groups:
+    - prod-viewers
+    - management
+EOF
+Apply the sync windows configuration:
+kubectl apply -f production-project-sync-windows.yaml
+Task 6: Monitoring and Validation
+Subtask 6.1: Validate Project Configurations
+Check all projects and their configurations:
+# List all projects
+argocd proj list
+
+# Get detailed information for each project
+for project in development staging production; do
+  echo "=== Project: $project ==="
+  argocd proj get $project
+  echo ""
+done
+Validate RBAC policies:
+# Check RBAC configuration
+kubectl get configmap argocd-rbac-cm -n argocd -o yaml
+
+# List all user accounts
+argocd account list
+Subtask 6.2: Test Application Deployments
+Test application creation in different projects:
+# Create applications in each environment
+kubectl create namespace development --dry-run=client -o yaml | kubectl apply -f -
+kubectl create namespace staging --dry-run=client -o yaml | kubectl apply -f -
+
+# Development application
+argocd app create dev-guestbook \
+  --project development \
+  --repo https://github.com/argoproj/argocd-example-apps.git \
+  --path guestbook \
+  --dest-server https://kubernetes.default.svc \
+  --dest-namespace development
+
+# Staging application
+argocd app create staging-guestbook \
+  --project staging \
+  --repo https://github.com/argoproj/argocd-example-apps.git \
+  --path guestbook \
+  --dest-server https://kubernetes.default.svc \
+  --dest-namespace staging
+Sync applications and verify deployment:
+# Sync development application
+argocd app sync dev-guestbook
+
+# Sync staging application
+argocd app sync staging-guestbook
+
+# Check application status
+argocd app list
+argocd app get dev-guestbook
+argocd app get staging-guestbook
+Subtask 6.3: Verify Access Controls
+Create a test script to verify user permissions:
+cat > test-rbac.sh << 'EOF'
+#!/bin/bash
+
+echo "Testing RBAC Configuration..."
+
+# Test developer1 access
+echo "=== Testing developer1 access ==="
+argocd logout 2>/dev/null
+if argocd login localhost:8080 --username developer1 --password DevPass123! --insecure; then
+    echo "✓ Developer1 login successful"
+    argocd proj get development >/dev/null 2>&1 && echo "✓ Can access development project" || echo "✗ Cannot access development project"
+    argocd proj get production >/dev/null 2>&1 && echo "✗ Should not access production project" || echo "✓ Correctly denied production project access"
+else
+    echo "✗ Developer1 login failed"
+fi
+
+# Test viewer1 access
+echo "=== Testing viewer1 access ==="
+argocd logout 2>/dev/null
+if argocd login localhost:8080 --username viewer1 --password ViewPass123! --insecure; then
+    echo "✓ Viewer1 login successful"
+    argocd app list >/dev/null 2>&1 && echo "✓ Can view applications" || echo "✗ Cannot view applications"
+    argocd app create test-app --project development --repo https://github.com/argoproj/argocd-example-apps.git --path guestbook --dest-server https://kubernetes.default.svc --dest-namespace development >/dev/null 2>&1 && echo "✗ Should not create applications" || echo "✓ Correctly denied application creation"
+else
+    echo "✗ Viewer1 login failed"
+fi
+
+# Login back as admin
+argocd logout 2>/dev/null
+argocd login localhost:8080 --username admin --password $(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure >/dev/null 2>&1
+
+echo "RBAC testing completed."
+EOF
+
+chmod +x test-rbac.sh
+./test-rbac.sh
+Troubleshooting Common Issues
+Issue 1: Users Cannot Login
+Problem: Local users cannot authenticate
+
+Solution:
+
+# Check if users are properly configured
+kubectl get configmap argocd-cm -n argocd -o yaml | grep accounts
+
+# Verify RBAC configuration
+kubectl get configmap argocd-rbac-cm -n argocd -o yaml
+
+# Restart ArgoCD server
+kubectl rollout restart deployment argocd-server -n argocd
+Issue 2: Permission Denied Errors
+Problem: Users get permission denied when accessing resources
+
+Solution:
+
+# Check RBAC policies
+argocd proj get <project-name>
+
+# Verify user group mappings
+kubectl get configmap argocd-rbac-cm -n argocd -o yaml | grep -A 10 policy.csv
+
+# Test specific permissions
+argocd account can-i <action> <resource> --as <username>
+Issue 3: Applications Cannot Be Created in Projects
+Problem: Applications fail to create due to project restrictions
+
+Solution:
+
+# Check project source repositories
+argocd proj get <project-name> | grep sourceRepos
+
+# Verify destination restrictions
+argocd proj get <project-name> | grep destinations
+
+# Check resource whitelists
+argocd proj get <project-name> | grep -A 20 namespaceResourceWhitelist
+Issue 4: Sync Windows Not Working
+Problem: Sync windows are not being enforced
+
+Solution:
+
+# Check sync window configuration
+argocd proj get <project-name> | grep -A 10 syncWindows
+
+# Verify current time matches sync window schedule
+date
+
+# Check ArgoCD server logs
+kubectl logs -n argocd deployment/argocd-server | grep sync
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Created environment-specific ArgoCD projects for development, staging, and production environments with appropriate configurations and restrictions
+Implemented robust RBAC controls using local users, groups, and role-based policies to secure access to ArgoCD resources
+Configured advanced project features including sync windows, resource whitelists/blacklists, and orphaned resource policies
+Tested and validated the RBAC configuration to ensure proper access controls are working as expected
+Learned troubleshooting techniques for common ArgoCD project and RBAC issues
+Why This Matters:
+
+ArgoCD projects and RBAC are crucial for implementing GitOps in enterprise environments where multiple teams need secure, controlled access to different environments. This lab demonstrates industry best practices for:
+
+Multi-tenancy: Isolating different teams and environments while sharing the same ArgoCD instance
+Security: Implementing least-privilege access controls and environment

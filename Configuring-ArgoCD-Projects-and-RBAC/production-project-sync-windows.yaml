@@ -1,0 +1,85 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: production
+  namespace: argocd
+spec:
+  description: Production environment with controlled sync windows
+  
+  sourceRepos:
+  - 'https://github.com/company/production-*'
+  
+  destinations:
+  - namespace: 'prod-*'
+    server: https://kubernetes.default.svc
+  - namespace: production
+    server: https://kubernetes.default.svc
+  
+  # Multiple sync windows for different scenarios
+  syncWindows:
+  # Regular deployment window
+  - kind: allow
+    schedule: '0 9-17 * * 1-5'  # Business hours, weekdays
+    duration: 8h
+    applications:
+    - '*'
+    manualSync: true
+    
+  # Emergency deployment window
+  - kind: allow
+    schedule: '0 0-23 * * 6-7'  # Weekends for emergency deployments
+    duration: 24h
+    applications:
+    - 'emergency-*'
+    manualSync: true
+    
+  # Maintenance window (deny deployments)
+  - kind: deny
+    schedule: '0 2-4 * * 1'  # Monday 2-4 AM maintenance
+    duration: 2h
+    applications:
+    - '*'
+    
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  roles:
+  - name: admin
+    description: Production administrator role
+    policies:
+    - p, proj:production:admin, applications, *, production/*, allow
+    - p, proj:production:admin, repositories, *, *, allow
+    groups:
+    - prod-admins
+    
+  - name: deployer
+    description: Limited deployment role for production
+    policies:
+    - p, proj:production:deployer, applications, get, production/*, allow
+    - p, proj:production:deployer, applications, sync, production/*, allow
+    - p, proj:production:deployer, repositories, get, *, allow
+    groups:
+    - prod-deployers
+    
+  - name: viewer
+    description: Read-only access to production
+    policies:
+    - p, proj:production:viewer, applications, get, production/*, allow
+    groups:
+    - prod-viewers
+    - management

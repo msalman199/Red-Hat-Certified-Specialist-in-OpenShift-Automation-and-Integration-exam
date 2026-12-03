@@ -1,0 +1,60 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: staging
+  namespace: argocd
+spec:
+  description: Staging environment project
+  
+  sourceRepos:
+  - 'https://github.com/company/staging-*'
+  - 'https://github.com/company/shared-*'
+  
+  destinations:
+  - namespace: 'staging-*'
+    server: https://kubernetes.default.svc
+  - namespace: staging
+    server: https://kubernetes.default.svc
+  
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: ''
+    kind: ServiceAccount
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: extensions
+    kind: Ingress
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  roles:
+  - name: deployer
+    description: Deployment role for staging environment
+    policies:
+    - p, proj:staging:deployer, applications, get, staging/*, allow
+    - p, proj:staging:deployer, applications, create, staging/*, allow
+    - p, proj:staging:deployer, applications, update, staging/*, allow
+    - p, proj:staging:deployer, applications, sync, staging/*, allow
+    - p, proj:staging:deployer, repositories, get, *, allow
+    groups:
+    - staging-deployers
+    
+  - name: viewer
+    description: Read-only access to staging project
+    policies:
+    - p, proj:staging:viewer, applications, get, staging/*, allow
+    - p, proj:staging:viewer, repositories, get, *, allow
+    groups:
+    - staging-viewers
+    - qa-team

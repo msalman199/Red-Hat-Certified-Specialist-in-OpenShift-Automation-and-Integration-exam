@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+data:
+  # Local users
+  accounts.developer1: login
+  accounts.staging-user: login
+  accounts.prod-admin: login
+  accounts.viewer1: login
+  
+  # User capabilities
+  accounts.developer1.enabled: "true"
+  accounts.staging-user.enabled: "true"
+  accounts.prod-admin.enabled: "true"
+  accounts.viewer1.enabled: "true"

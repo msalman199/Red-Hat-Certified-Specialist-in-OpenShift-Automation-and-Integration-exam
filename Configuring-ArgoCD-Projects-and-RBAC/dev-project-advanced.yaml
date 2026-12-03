@@ -1,0 +1,83 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: development
+  namespace: argocd
+spec:
+  description: Development environment project with advanced policies
+  
+  sourceRepos:
+  - 'https://github.com/*'
+  - 'https://gitlab.com/*'
+  
+  destinations:
+  - namespace: 'dev-*'
+    server: https://kubernetes.default.svc
+  - namespace: development
+    server: https://kubernetes.default.svc
+  
+  # Orphaned resources policy
+  orphanedResources:
+    warn: true
+    ignore:
+    - group: ''
+      kind: ConfigMap
+      name: 'kube-*'
+  
+  # Signature keys for verification
+  signatureKeys:
+  - keyID: 4AEE18F83AFDEB23
+  
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRole
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRoleBinding
+  
+  namespaceResourceWhitelist:
+  - group: ''
+    kind: ConfigMap
+  - group: ''
+    kind: Secret
+  - group: ''
+    kind: Service
+  - group: ''
+    kind: ServiceAccount
+  - group: apps
+    kind: Deployment
+  - group: apps
+    kind: ReplicaSet
+  - group: extensions
+    kind: Ingress
+  - group: networking.k8s.io
+    kind: Ingress
+  
+  # Resource blacklist (denied resources)
+  namespaceResourceBlacklist:
+  - group: ''
+    kind: ResourceQuota
+  - group: ''
+    kind: LimitRange
+  
+  roles:
+  - name: developer
+    description: Developer role for development project
+    policies:
+    - p, proj:development:developer, applications, get, development/*, allow
+    - p, proj:development:developer, applications, create, development/*, allow
+    - p, proj:development:developer, applications, update, development/*, allow
+    - p, proj:development:developer, applications, delete, development/*, allow
+    - p, proj:development:developer, applications, sync, development/*, allow
+    - p, proj:development:developer, repositories, get, *, allow
+    groups:
+    - dev-team
+    
+  - name: viewer
+    description: Read-only access to development project
+    policies:
+    - p, proj:development:viewer, applications, get, development/*, allow
+    - p, proj:development:viewer, repositories, get, *, allow
+    groups:
+    - dev-viewers
