@@ -1,0 +1,17 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: secure-pipeline
+  namespace: pipeline-security-lab
+spec:
+  params:
+    - name: image-name
+      type: string
+      default: "my-app:latest"
+  tasks:
+    - name: secure-build
+      taskRef:
+        name: secure-build-task
+      params:
+        - name: image-name
+          value: $(params.image-name)

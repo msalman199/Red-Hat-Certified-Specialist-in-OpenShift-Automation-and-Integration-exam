@@ -1,0 +1,662 @@
+Lab 12: Securing Pipelines and Managing Secrets
+Objectives
+By the end of this lab, students will be able to:
+
+Create and manage Kubernetes secrets for sensitive data storage
+Implement secure secret management in Tekton pipelines
+Configure ArgoCD to handle secrets securely in GitOps workflows
+Apply security best practices for CI/CD pipeline secret management
+Understand the difference between various secret types and their use cases
+Implement secret rotation and access control mechanisms
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Tekton pipelines and tasks
+Knowledge of ArgoCD and GitOps principles
+Experience with YAML configuration files
+Understanding of container security concepts
+Basic command-line interface skills
+Lab Environment
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to begin - no need to build your own VM or install software.
+
+Your lab environment includes:
+
+Kubernetes cluster (minikube or kind)
+Tekton Pipelines installed
+ArgoCD installed and configured
+kubectl CLI tool
+Git client
+Text editor (vim/nano)
+Task 1: Store and Manage Secrets Using Kubernetes Secrets and Tekton Secrets
+Subtask 1.1: Understanding Kubernetes Secret Types
+First, let's explore the different types of secrets available in Kubernetes.
+
+Step 1: Connect to your lab environment and verify cluster access
+
+# Check cluster status
+kubectl cluster-info
+
+# Verify Tekton installation
+kubectl get pods -n tekton-pipelines
+
+# Check current namespace
+kubectl config current-context
+Step 2: Create a dedicated namespace for our lab
+
+# Create namespace for lab exercises
+kubectl create namespace pipeline-security-lab
+
+# Set as default namespace
+kubectl config set-context --current --namespace=pipeline-security-lab
+Subtask 1.2: Creating Basic Kubernetes Secrets
+Step 1: Create a generic secret for database credentials
+
+# Create secret using kubectl command
+kubectl create secret generic database-credentials \
+  --from-literal=username=dbuser \
+  --from-literal=password=supersecretpassword \
+  --from-literal=host=database.example.com \
+  --from-literal=port=5432
+Step 2: Create a secret from a file
+
+# Create a configuration file
+cat > database-config.properties << EOF
+database.url=jdbc:postgresql://database.example.com:5432/myapp
+database.driver=org.postgresql.Driver
+database.pool.size=10
+EOF
+
+# Create secret from file
+kubectl create secret generic database-config \
+  --from-file=database-config.properties
+Step 3: Create a Docker registry secret
+
+# Create Docker registry secret
+kubectl create secret docker-registry my-registry-secret \
+  --docker-server=registry.example.com \
+  --docker-username=myuser \
+  --docker-password=mypassword \
+  --docker-email=user@example.com
+Step 4: Verify created secrets
+
+# List all secrets
+kubectl get secrets
+
+# Describe a secret (note: values are base64 encoded)
+kubectl describe secret database-credentials
+
+# View secret in YAML format
+kubectl get secret database-credentials -o yaml
+Subtask 1.3: Creating Secrets Using YAML Manifests
+Step 1: Create a secret manifest file
+
+cat > api-keys-secret.yaml << EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-keys
+  namespace: pipeline-security-lab
+type: Opaque
+data:
+  # Values must be base64 encoded
+  github-token: $(echo -n "ghp_your_github_token_here" | base64 -w 0)
+  slack-webhook: $(echo -n "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK" | base64 -w 0)
+  api-key: $(echo -n "your-api-key-here" | base64 -w 0)
+EOF
+Step 2: Apply the secret manifest
+
+# Apply the secret
+kubectl apply -f api-keys-secret.yaml
+
+# Verify creation
+kubectl get secret api-keys -o yaml
+Subtask 1.4: Implementing Tekton Secrets
+Step 1: Create a Tekton task that uses secrets
+
+cat > secure-build-task.yaml << EOF
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: secure-build-task
+  namespace: pipeline-security-lab
+spec:
+  params:
+    - name: image-name
+      type: string
+      description: Name of the image to build
+  steps:
+    - name: build-and-push
+      image: gcr.io/kaniko-project/executor:latest
+      env:
+        - name: DOCKER_CONFIG
+          value: /kaniko/.docker
+        - name: API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: api-keys
+              key: api-key
+        - name: GITHUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: api-keys
+              key: github-token
+      script: |
+        #!/bin/sh
+        echo "Building image: \$(params.image-name)"
+        echo "API Key length: \${#API_KEY}"
+        echo "GitHub Token length: \${#GITHUB_TOKEN}"
+        echo "Secrets loaded successfully!"
+        # In real scenario, use these for actual build/push operations
+      volumeMounts:
+        - name: docker-config
+          mountPath: /kaniko/.docker
+  volumes:
+    - name: docker-config
+      secret:
+        secretName: my-registry-secret
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+EOF
+Step 2: Apply the Tekton task
+
+kubectl apply -f secure-build-task.yaml
+Step 3: Create a pipeline that uses the secure task
+
+cat > secure-pipeline.yaml << EOF
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: secure-pipeline
+  namespace: pipeline-security-lab
+spec:
+  params:
+    - name: image-name
+      type: string
+      default: "my-app:latest"
+  tasks:
+    - name: secure-build
+      taskRef:
+        name: secure-build-task
+      params:
+        - name: image-name
+          value: \$(params.image-name)
+EOF
+Step 4: Apply and run the pipeline
+
+# Apply pipeline
+kubectl apply -f secure-pipeline.yaml
+
+# Create pipeline run
+cat > secure-pipeline-run.yaml << EOF
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: secure-pipeline-run-$(date +%s)
+  namespace: pipeline-security-lab
+spec:
+  pipelineRef:
+    name: secure-pipeline
+  params:
+    - name: image-name
+      value: "secure-app:v1.0"
+EOF
+
+# Run the pipeline
+kubectl apply -f secure-pipeline-run.yaml
+Step 5: Monitor pipeline execution
+
+# Check pipeline run status
+kubectl get pipelineruns
+
+# View logs (replace with actual pipeline run name)
+kubectl logs -f $(kubectl get pipelineruns -o name | head -1 | cut -d'/' -f2) -c step-build-and-push
+Task 2: Secure Credentials in GitOps Using ArgoCD's Secrets Management
+Subtask 2.1: Setting Up ArgoCD Secret Management
+Step 1: Verify ArgoCD installation
+
+# Check ArgoCD pods
+kubectl get pods -n argocd
+
+# Get ArgoCD server service
+kubectl get svc -n argocd
+Step 2: Access ArgoCD UI (if needed)
+
+# Port forward to access ArgoCD UI
+kubectl port-forward svc/argocd-server -n argocd 8080:443 &
+
+# Get initial admin password
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d
+Subtask 2.2: Creating Repository Secrets for ArgoCD
+Step 1: Create a private repository secret
+
+cat > argocd-repo-secret.yaml << EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: private-repo-secret
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+type: Opaque
+stringData:
+  type: git
+  url: https://github.com/your-org/private-repo
+  username: your-username
+  password: your-personal-access-token
+EOF
+Step 2: Apply the repository secret
+
+kubectl apply -f argocd-repo-secret.yaml
+Step 3: Create a cluster secret for ArgoCD
+
+cat > argocd-cluster-secret.yaml << EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: staging-cluster-secret
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: cluster
+type: Opaque
+stringData:
+  name: staging-cluster
+  server: https://staging-cluster.example.com
+  config: |
+    {
+      "bearerToken": "your-cluster-bearer-token",
+      "tlsClientConfig": {
+        "insecure": false,
+        "caData": "base64-encoded-ca-cert"
+      }
+    }
+EOF
+Subtask 2.3: Implementing Sealed Secrets with ArgoCD
+Step 1: Install Sealed Secrets controller
+
+# Install sealed secrets controller
+kubectl apply -f https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.18.0/controller.yaml
+
+# Wait for controller to be ready
+kubectl wait --for=condition=Ready pod -l name=sealed-secrets-controller -n kube-system --timeout=300s
+Step 2: Install kubeseal CLI tool
+
+# Download and install kubeseal
+wget https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.18.0/kubeseal-0.18.0-linux-amd64.tar.gz
+tar -xzf kubeseal-0.18.0-linux-amd64.tar.gz
+sudo mv kubeseal /usr/local/bin/
+Step 3: Create a regular secret and seal it
+
+# Create a temporary secret file
+cat > temp-secret.yaml << EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-database-secret
+  namespace: pipeline-security-lab
+type: Opaque
+stringData:
+  username: appuser
+  password: verysecretpassword
+  connection-string: "postgresql://appuser:verysecretpassword@db.example.com:5432/appdb"
+EOF
+
+# Seal the secret
+kubeseal -f temp-secret.yaml -w sealed-app-database-secret.yaml
+
+# Remove temporary file
+rm temp-secret.yaml
+Step 4: View the sealed secret
+
+cat sealed-app-database-secret.yaml
+Subtask 2.4: Creating ArgoCD Application with Secret Management
+Step 1: Create a sample application manifest repository structure
+
+# Create directory structure for GitOps repo
+mkdir -p gitops-repo/applications/sample-app/overlays/production
+
+# Create base kustomization
+cat > gitops-repo/applications/sample-app/kustomization.yaml << EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - sealed-secret.yaml
+EOF
+
+# Create deployment that uses secrets
+cat > gitops-repo/applications/sample-app/deployment.yaml << EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  namespace: pipeline-security-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sample-app
+  template:
+    metadata:
+      labels:
+        app: sample-app
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.21
+          ports:
+            - containerPort: 80
+          env:
+            - name: DATABASE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: app-database-secret
+                  key: username
+            - name: DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-database-secret
+                  key: password
+            - name: DATABASE_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: app-database-secret
+                  key: connection-string
+EOF
+
+# Create service
+cat > gitops-repo/applications/sample-app/service.yaml << EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app-service
+  namespace: pipeline-security-lab
+spec:
+  selector:
+    app: sample-app
+  ports:
+    - port: 80
+      targetPort: 80
+  type: ClusterIP
+EOF
+
+# Copy sealed secret to the repo
+cp sealed-app-database-secret.yaml gitops-repo/applications/sample-app/sealed-secret.yaml
+Step 2: Create ArgoCD application
+
+cat > argocd-application.yaml << EOF
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: secure-sample-app
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: file://$(pwd)/gitops-repo
+    targetRevision: HEAD
+    path: applications/sample-app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: pipeline-security-lab
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+EOF
+Step 3: Apply the ArgoCD application
+
+kubectl apply -f argocd-application.yaml
+Subtask 2.5: Implementing External Secrets Operator
+Step 1: Install External Secrets Operator
+
+# Add External Secrets Operator Helm repository
+helm repo add external-secrets https://charts.external-secrets.io
+
+# Install External Secrets Operator
+helm install external-secrets external-secrets/external-secrets -n external-secrets-system --create-namespace
+Step 2: Create a secret store (using Kubernetes secrets as backend for demo)
+
+cat > secret-store.yaml << EOF
+apiVersion: external-secrets.io/v1beta1
+kind: SecretStore
+metadata:
+  name: kubernetes-secret-store
+  namespace: pipeline-security-lab
+spec:
+  provider:
+    kubernetes:
+      server:
+        caProvider:
+          type: ConfigMap
+          name: kube-root-ca.crt
+          key: ca.crt
+      auth:
+        serviceAccount:
+          name: external-secrets-sa
+EOF
+Step 3: Create service account for External Secrets
+
+cat > external-secrets-sa.yaml << EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: external-secrets-sa
+  namespace: pipeline-security-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: external-secrets-reader
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: external-secrets-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: external-secrets-reader
+subjects:
+  - kind: ServiceAccount
+    name: external-secrets-sa
+    namespace: pipeline-security-lab
+EOF
+Step 4: Apply External Secrets configuration
+
+kubectl apply -f external-secrets-sa.yaml
+kubectl apply -f secret-store.yaml
+Step 5: Create an External Secret
+
+cat > external-secret.yaml << EOF
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: app-config-external
+  namespace: pipeline-security-lab
+spec:
+  refreshInterval: 30s
+  secretStoreRef:
+    name: kubernetes-secret-store
+    kind: SecretStore
+  target:
+    name: app-config-from-external
+    creationPolicy: Owner
+  data:
+    - secretKey: api-key
+      remoteRef:
+        key: api-keys
+        property: api-key
+    - secretKey: github-token
+      remoteRef:
+        key: api-keys
+        property: github-token
+EOF
+Step 6: Apply and verify External Secret
+
+kubectl apply -f external-secret.yaml
+
+# Check if secret was created
+kubectl get secret app-config-from-external
+
+# Verify External Secret status
+kubectl get externalsecret app-config-external
+Verification and Testing
+Step 1: Verify all secrets are properly created
+# List all secrets in the namespace
+kubectl get secrets -n pipeline-security-lab
+
+# Check if sealed secret was unsealed
+kubectl get secret app-database-secret -n pipeline-security-lab -o yaml
+Step 2: Test pipeline with secrets
+# Check latest pipeline run
+kubectl get pipelineruns -n pipeline-security-lab
+
+# View pipeline logs to confirm secrets were loaded
+LATEST_RUN=$(kubectl get pipelineruns -n pipeline-security-lab -o name | head -1)
+kubectl logs $LATEST_RUN -c step-build-and-push -n pipeline-security-lab
+Step 3: Verify ArgoCD application deployment
+# Check ArgoCD application status
+kubectl get application secure-sample-app -n argocd
+
+# Verify deployed resources
+kubectl get deployment,service,secret -n pipeline-security-lab -l app=sample-app
+Security Best Practices Implementation
+Step 1: Implement RBAC for secret access
+cat > secret-rbac.yaml << EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: pipeline-security-lab
+  name: secret-reader
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+    resourceNames: ["database-credentials", "api-keys"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: secret-reader-binding
+  namespace: pipeline-security-lab
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-service-account
+    namespace: pipeline-security-lab
+roleRef:
+  kind: Role
+  name: secret-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-service-account
+  namespace: pipeline-security-lab
+EOF
+Step 2: Apply RBAC configuration
+
+kubectl apply -f secret-rbac.yaml
+Step 3: Implement secret rotation strategy
+cat > secret-rotation-job.yaml << EOF
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: secret-rotation-job
+  namespace: pipeline-security-lab
+spec:
+  schedule: "0 2 * * 0"  # Weekly on Sunday at 2 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: rotate-secrets
+              image: bitnami/kubectl:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  echo "Secret rotation job started at $(date)"
+                  # Add your secret rotation logic here
+                  # This is a placeholder for demonstration
+                  kubectl get secrets -n pipeline-security-lab
+                  echo "Secret rotation completed at $(date)"
+          restartPolicy: OnFailure
+EOF
+Step 4: Apply secret rotation job
+
+kubectl apply -f secret-rotation-job.yaml
+Troubleshooting Common Issues
+Issue 1: Sealed Secret not unsealing
+# Check sealed secrets controller logs
+kubectl logs -n kube-system -l name=sealed-secrets-controller
+
+# Verify sealed secret format
+kubectl describe sealedsecret app-database-secret -n pipeline-security-lab
+Issue 2: Pipeline cannot access secrets
+# Check service account permissions
+kubectl describe serviceaccount pipeline-service-account -n pipeline-security-lab
+
+# Verify secret exists and has correct keys
+kubectl get secret api-keys -n pipeline-security-lab -o yaml
+Issue 3: ArgoCD application sync issues
+# Check ArgoCD application status
+kubectl describe application secure-sample-app -n argocd
+
+# View ArgoCD server logs
+kubectl logs -n argocd -l app.kubernetes.io/name=argocd-server
+Cleanup
+To clean up the lab environment:
+
+# Delete ArgoCD application
+kubectl delete application secure-sample-app -n argocd
+
+# Delete namespace and all resources
+kubectl delete namespace pipeline-security-lab
+
+# Remove External Secrets Operator
+helm uninstall external-secrets -n external-secrets-system
+kubectl delete namespace external-secrets-system
+
+# Remove Sealed Secrets controller
+kubectl delete -f https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.18.0/controller.yaml
+
+# Clean up local files
+rm -rf gitops-repo/
+rm *.yaml
+Conclusion
+In this comprehensive lab, you have successfully implemented secure secret management practices for CI/CD pipelines using Tekton and ArgoCD. You accomplished the following key objectives:
+
+What You Learned:
+
+Created and managed various types of Kubernetes secrets (generic, Docker registry, and file-based)
+Implemented secure secret handling in Tekton pipelines using environment variables and volume mounts
+Configured ArgoCD for secure GitOps workflows with repository and cluster secrets
+Deployed Sealed Secrets for encrypting secrets at rest in Git repositories
+Set up External Secrets Operator for dynamic secret management
+Implemented RBAC controls for secret access
+Created automated secret rotation strategies
+Why This Matters: Secret management is critical for maintaining security in modern DevOps environments. Proper secret handling prevents credential exposure, reduces security vulnerabilities, and ensures compliance with security standards. The techniques you learned are essential for:
+
+Production Security: Protecting sensitive data in real-world applications
+Compliance: Meeting regulatory requirements for data protection
+Operational Excellence: Implementing automated, scalable secret management
+Career Development: These skills are highly valued in DevOps and Platform Engineering roles
+Next Steps:
+
+Explore integration with external secret management systems like HashiCorp Vault or AWS Secrets Manager
+Implement secret scanning in your CI/CD pipelines
+Practice with more complex multi-environment secret management scenarios
+Study advanced ArgoCD patterns for large-scale GitOps deployments
+The security practices you've implemented in this lab form the foundation for building robust, secure CI/CD pipelines that can be trusted with production workloads.

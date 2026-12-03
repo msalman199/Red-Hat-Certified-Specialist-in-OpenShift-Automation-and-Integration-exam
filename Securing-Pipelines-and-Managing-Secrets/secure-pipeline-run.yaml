@@ -1,0 +1,11 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: secure-pipeline-run-1796317289
+  namespace: pipeline-security-lab
+spec:
+  pipelineRef:
+    name: secure-pipeline
+  params:
+    - name: image-name
+      value: "secure-app:v1.0"

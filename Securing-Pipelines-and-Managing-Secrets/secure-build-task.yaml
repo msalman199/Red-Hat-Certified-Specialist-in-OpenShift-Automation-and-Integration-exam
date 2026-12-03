@@ -1,0 +1,43 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: secure-build-task
+  namespace: pipeline-security-lab
+spec:
+  params:
+    - name: image-name
+      type: string
+      description: Name of the image to build
+  steps:
+    - name: build-and-push
+      image: gcr.io/kaniko-project/executor:latest
+      env:
+        - name: DOCKER_CONFIG
+          value: /kaniko/.docker
+        - name: API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: api-keys
+              key: api-key
+        - name: GITHUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: api-keys
+              key: github-token
+      script: |
+        #!/bin/sh
+        echo "Building image: $(params.image-name)"
+        echo "API Key length: ${#API_KEY}"
+        echo "GitHub Token length: ${#GITHUB_TOKEN}"
+        echo "Secrets loaded successfully!"
+        # In real scenario, use these for actual build/push operations
+      volumeMounts:
+        - name: docker-config
+          mountPath: /kaniko/.docker
+  volumes:
+    - name: docker-config
+      secret:
+        secretName: my-registry-secret
+        items:
+          - key: .dockerconfigjson
+            path: config.json
