@@ -1,0 +1,412 @@
+Lab Material
+Lab 18: Automating Compliance with GitOps
+Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamentals of compliance automation in GitOps workflows
+Configure policy enforcement using Open Policy Agent (OPA) Gatekeeper
+Build a Tekton pipeline that validates Kubernetes manifests against compliance rules
+Test policy enforcement by deploying compliant and non-compliant workloads
+Monitor and report on compliance status across a GitOps-managed namespace
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Git version control and GitOps principles
+Knowledge of YAML configuration files
+Experience with command-line interface (CLI) tools
+Basic understanding of container security concepts (security contexts, labels)
+Required Knowledge Areas
+Kubernetes Administration: basic kubectl usage, deployments, labels
+GitOps Concepts: declarative configuration, continuous deployment
+Policy-as-Code: understanding of admission control and constraint-based policy enforcement
+Lab Environment Setup
+This lab uses a pre-configured Linux-based cloud machine with a working Kubernetes cluster already provisioned. Simply click Start Lab to access your environment - no need to build your own VM.
+
+Verify the pre-installed tools before proceeding:
+
+# Verify Kubernetes cluster access
+kubectl cluster-info
+
+# Verify kubectl, git, and jq are available
+kubectl version --client
+git --version
+jq --version
+If jq is missing, install it with your distro's package manager, for example:
+
+sudo apt-get update && sudo apt-get install -y jq
+This lab installs Gatekeeper and Tekton Pipelines directly onto the existing cluster, so no additional cluster provisioning is required.
+
+Task 1: Set Up Policy Enforcement with OPA Gatekeeper
+Subtask 1.1: Prepare the Namespace
+# Create a working namespace for this lab
+kubectl create namespace gitops-compliance
+
+# Set it as the default namespace for this session
+kubectl config set-context --current --namespace=gitops-compliance
+Deliverable: Running kubectl get namespace gitops-compliance returns the namespace with STATUS: Active.
+
+Subtask 1.2: Install Gatekeeper
+# Install Gatekeeper (adjust the version tag if your cluster requires a different release)
+kubectl apply -f https://raw.githubusercontent.com/open-policy-agent/gatekeeper/release-3.14/deploy/gatekeeper.yaml
+
+# Wait for the controller manager to become available
+kubectl wait --for=condition=available --timeout=300s deployment/gatekeeper-controller-manager -n gatekeeper-system
+Deliverable: The command completes with deployment.apps/gatekeeper-controller-manager condition met. Confirm with:
+
+kubectl get pods -n gatekeeper-system
+All pods should show STATUS: Running.
+
+Subtask 1.3: Create a Constraint Template for Required Labels
+Compliance frameworks (SOC2, PCI-DSS, HIPAA) typically require traceability metadata on every workload: owner, environment, and version. We enforce this with a Gatekeeper ConstraintTemplate.
+
+mkdir -p ~/compliance-policies
+cd ~/compliance-policies
+
+cat << 'EOF' > required-labels-template.yaml
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+
+        violation[{"msg": msg}] {
+          required := input.parameters.labels
+          provided := input.review.object.metadata.labels
+          missing := required[_]
+          not provided[missing]
+          msg := sprintf("Missing required label: %v", [missing])
+        }
+EOF
+
+kubectl apply -f required-labels-template.yaml
+Deliverable: Run kubectl get constrainttemplates and confirm k8srequiredlabels appears in the output.
+
+Subtask 1.4: Create the Constraint
+Constraints activate a template against specific resource kinds.
+
+cat << 'EOF' > required-labels-constraint.yaml
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: must-have-compliance-labels
+spec:
+  match:
+    kinds:
+      - apiGroups: ["apps"]
+        kinds: ["Deployment"]
+  parameters:
+    labels: ["app", "version", "environment", "owner"]
+EOF
+
+kubectl apply -f required-labels-constraint.yaml
+
+# Gatekeeper needs a few seconds to sync the CRD before enforcement is active
+sleep 10
+kubectl get constraints
+Deliverable: kubectl get k8srequiredlabels must-have-compliance-labels returns the constraint with no errors in TOTAL-VIOLATIONS.
+
+Subtask 1.5: Verify Enforcement
+# Attempt to deploy a non-compliant workload (missing required labels)
+cat << 'EOF' > /tmp/non-compliant-app.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: non-compliant-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: non-compliant-app
+  template:
+    metadata:
+      labels:
+        app: non-compliant-app
+    spec:
+      containers:
+      - name: app
+        image: nginx:1.21-alpine
+        ports:
+        - containerPort: 80
+EOF
+
+kubectl apply -f /tmp/non-compliant-app.yaml
+Deliverable: The apply command is rejected with an error such as:
+
+Error from server ([denied by must-have-compliance-labels] Missing required label: version): error when creating "/tmp/non-compliant-app.yaml": admission webhook "validation.gatekeeper.sh" denied the request
+This confirms the admission controller is actively blocking non-compliant deployments.
+
+Task 2: Validate Compliance in a Tekton Pipeline
+Subtask 2.1: Install Tekton Pipelines
+kubectl apply --filename https://storage.googleapis.com/tekton-releases/pipeline/latest/release.yaml
+
+kubectl wait --for=condition=available --timeout=300s deployment/tekton-pipelines-controller -n tekton-pipelines
+Deliverable: kubectl get pods -n tekton-pipelines shows the controller and webhook pods as Running.
+
+Subtask 2.2: Create a Sample Application Repository
+mkdir -p ~/sample-app/manifests
+cd ~/sample-app
+
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+cat << 'EOF' > manifests/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  labels:
+    app: sample-app
+    version: "1.0.0"
+    environment: development
+    owner: platform-team
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sample-app
+  template:
+    metadata:
+      labels:
+        app: sample-app
+        version: "1.0.0"
+    spec:
+      containers:
+      - name: app
+        image: nginx:1.21-alpine
+        ports:
+        - containerPort: 80
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: var-cache
+          mountPath: /var/cache/nginx
+        - name: var-run
+          mountPath: /var/run
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: var-cache
+        emptyDir: {}
+      - name: var-run
+        emptyDir: {}
+EOF
+
+git add .
+git commit -m "Initial compliant application manifest"
+Deliverable: git log --oneline shows one commit, and cat manifests/deployment.yaml displays the file above.
+
+Subtask 2.3: Create a Tekton Task for Compliance Validation
+This task checks manifests in a workspace for the four required labels before allowing a pipeline to proceed. Since Tekton pipelines run in-cluster and cannot reach a local filesystem, we seed the workspace directly from a ConfigMap instead of cloning a remote repository.
+
+cd ~/sample-app
+
+# Package the manifest into a ConfigMap so the Tekton task can read it
+kubectl create configmap sample-app-manifests \
+  --from-file=deployment.yaml=manifests/deployment.yaml \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+cat << 'EOF' > compliance-validation-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: compliance-validation
+spec:
+  workspaces:
+  - name: source
+    description: Workspace containing manifests to validate
+  steps:
+  - name: validate-labels
+    image: bitnami/kubectl:latest
+    script: |
+      #!/bin/bash
+      set -e
+
+      echo "Validating Kubernetes manifests for required compliance labels..."
+      cd $(workspaces.source.path)
+
+      required_labels=("app" "version" "environment" "owner")
+      status=0
+
+      for file in *.yaml; do
+        echo "Checking $file..."
+        for label in "${required_labels[@]}"; do
+          if ! grep -q "${label}:" "$file"; then
+            echo "FAIL: Missing required label '${label}' in $file"
+            status=1
+          fi
+        done
+      done
+
+      if [ "$status" -ne 0 ]; then
+        echo "Compliance validation failed."
+        exit 1
+      fi
+
+      echo "All manifests passed compliance validation."
+EOF
+
+kubectl apply -f compliance-validation-task.yaml
+Deliverable: kubectl get tasks lists compliance-validation.
+
+Subtask 2.4: Run the Pipeline Against the Manifest
+cat << 'EOF' > compliance-pipeline.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: compliance-pipeline
+spec:
+  workspaces:
+  - name: shared-workspace
+  tasks:
+  - name: validate-compliance
+    taskRef:
+      name: compliance-validation
+    workspaces:
+    - name: source
+      workspace: shared-workspace
+EOF
+
+kubectl apply -f compliance-pipeline.yaml
+
+cat << 'EOF' > pipeline-run.yaml
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: compliance-test-run
+  namespace: gitops-compliance
+spec:
+  pipelineRef:
+    name: compliance-pipeline
+  workspaces:
+  - name: shared-workspace
+    volumeClaimTemplate:
+      spec:
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+podTemplate: {}
+EOF
+Since the task reads manifests from a workspace, seed the workspace by running an init container step that copies the ConfigMap data. Update the task's workspace source by mounting the ConfigMap directly instead, which is simpler and avoids extra pipeline steps:
+
+# Recreate the PipelineRun so the workspace is backed by the ConfigMap volume
+cat << 'EOF' > pipeline-run.yaml
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: compliance-test-run
+  namespace: gitops-compliance
+spec:
+  pipelineRef:
+    name: compliance-pipeline
+  workspaces:
+  - name: shared-workspace
+    configMap:
+      name: sample-app-manifests
+EOF
+
+kubectl apply -f pipeline-run.yaml
+Deliverable: Monitor the run and confirm success:
+
+kubectl get pipelineruns -n gitops-compliance
+
+# Wait for completion then check status
+kubectl wait --for=condition=succeeded --timeout=180s pipelinerun/compliance-test-run -n gitops-compliance
+
+# View logs from the validation step
+kubectl logs -n gitops-compliance -l tekton.dev/pipelineRun=compliance-test-run --all-containers
+Expected log output includes:
+
+Checking deployment.yaml...
+All manifests passed compliance validation.
+And kubectl get pipelinerun compliance-test-run -n gitops-compliance shows SUCCEEDED: True.
+
+Task 3: Test Enforcement End-to-End and Generate a Compliance Report
+Subtask 3.1: Confirm a Compliant Deployment Succeeds
+kubectl apply -f ~/sample-app/manifests/deployment.yaml -n gitops-compliance
+kubectl get deployment sample-app -n gitops-compliance
+Deliverable: The deployment is created successfully and kubectl get deployment sample-app -n gitops-compliance shows READY: 2/2 once pods start (allow up to a minute for image pulls).
+
+Subtask 3.2: Re-confirm the Non-Compliant Deployment Is Blocked
+kubectl apply -f /tmp/non-compliant-app.yaml -n gitops-compliance 2>&1 | tee /tmp/enforcement-test.log
+
+grep -q "denied" /tmp/enforcement-test.log && echo "Policy enforcement confirmed" || echo "Policy enforcement FAILED"
+Deliverable: The console prints Policy enforcement confirmed.
+
+Subtask 3.3: Generate a Compliance Report
+mkdir -p ~/monitoring
+cd ~/monitoring
+
+cat << 'EOF' > generate-compliance-report.sh
+#!/bin/bash
+set -e
+
+NAMESPACE="gitops-compliance"
+REPORT_FILE="compliance-report-$(date +%Y%m%d-%H%M%S).json"
+
+total_deployments=$(kubectl get deployments -n "$NAMESPACE" --no-headers 2>/dev/null | wc -l)
+compliant_deployments=$(kubectl get deployments -n "$NAMESPACE" -o json | \
+  jq '[.items[] | select(.metadata.labels.app != null and .metadata.labels.version != null and .metadata.labels.environment != null and .metadata.labels.owner != null)] | length')
+
+violations=$(kubectl get k8srequiredlabels -o json 2>/dev/null | \
+  jq '[.items[] | select(.status.totalViolations != null and .status.totalViolations > 0)] | length')
+
+cat << EOJ > "$REPORT_FILE"
+{
+  "timestamp": "$(date -Iseconds)",
+  "namespace": "$NAMESPACE",
+  "total_deployments": $total_deployments,
+  "compliant_deployments": $compliant_deployments,
+  "constraints_with_violations": ${violations:-0}
+}
+EOJ
+
+echo "Compliance report generated: $REPORT_FILE"
+echo ""
+echo "=== Compliance Report Summary ==="
+jq -r '
+  "Timestamp: " + .timestamp,
+  "Namespace: " + .namespace,
+  "Total Deployments: " + (.total_deployments | tostring),
+  "Compliant Deployments: " + (.compliant_deployments | tostring)
+' "$REPORT_FILE"
+EOF
+
+chmod +x generate-compliance-report.sh
+./generate-compliance-report.sh
+Deliverable: A file named compliance-report-<timestamp>.json exists in ~/monitoring, and the printed summary shows Total Deployments: 1 and Compliant Deployments: 1 (reflecting the sample-app deployment).
+
+Expected Outcomes
+A Gatekeeper constraint actively blocks Kubernetes deployments missing required compliance labels while allowing compliant ones through
+A Tekton pipeline automatically validates manifests for compliance labels and reports pass/fail status in its logs
+A generated JSON compliance report summarizes the compliance state of the namespace on demand
+Troubleshooting
+Issue 1: The non-compliant deployment is not blocked (no "denied" message appears). Diagnostic hint: Check that the constraint has synced by running kubectl get k8srequiredlabels must-have-compliance-labels -o yaml and inspect the status field. Gatekeeper's constraint controller can take up to 10-15 seconds after kubectl apply before enforcement is active; also verify the gatekeeper-controller-manager pods are Running.
+
+Issue 2: The PipelineRun stays in Unknown or Running state and never completes. Diagnostic hint: Run kubectl describe pipelinerun compliance-test-run -n gitops-compliance and check the TaskRun events for image pull errors or workspace binding issues. Confirm the sample-app-manifests ConfigMap exists with kubectl get configmap sample-app-manifests -n gitops-compliance.
+
+Conclusion
+In this lab, students built a working compliance automation pipeline on Kubernetes by combining OPA Gatekeeper for policy enforcement with Tekton Pipelines for automated validation. Students created a constraint template and constraint that require traceability labels on every deployment, verified that non-compliant workloads are rejected at admission time, and built a Tekton pipeline that independently validates manifests for the same compliance rules before they reach the cluster. Finally, students generated a JSON compliance report summarizing the compliance posture of the namespace, demonstrating how policy-as-code and pipeline-based validation work together to give teams continuous, auditable assurance that GitOps-managed workloads meet organizational compliance requirements. Students should now be comfortable extending these constraint templates to enforce additional rules, such as container security contexts or resource limits, and wiring similar validation tasks into production CI/CD pipelines.
