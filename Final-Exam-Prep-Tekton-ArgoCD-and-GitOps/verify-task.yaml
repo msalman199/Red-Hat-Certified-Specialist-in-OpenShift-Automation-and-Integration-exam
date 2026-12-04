@@ -1,0 +1,20 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: verify-checkout
+  namespace: gitops-cicd
+spec:
+  description: List files in the cloned repository to confirm the clone succeeded
+  workspaces:
+    - name: source
+      description: Workspace containing the cloned source code
+  steps:
+    - name: list-files
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      script: |
+        #!/bin/bash
+        set -e
+        echo "Contents of cloned repository:"
+        ls -la "$(workspaces.source.path)"
+        echo "package.json contents (if present):"
+        cat "$(workspaces.source.path)/package.json" 2>/dev/null || echo "No package.json found, but clone succeeded."

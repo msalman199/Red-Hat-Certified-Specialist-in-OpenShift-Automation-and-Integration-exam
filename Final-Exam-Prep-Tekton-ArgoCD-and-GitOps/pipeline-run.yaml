@@ -1,0 +1,17 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: gitops-verify-run
+  namespace: gitops-cicd
+spec:
+  pipelineRef:
+    name: gitops-verify-pipeline
+  params:
+    - name: git-url
+      value: https://github.com/sclorg/nodejs-ex.git
+    - name: git-revision
+      value: master
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc

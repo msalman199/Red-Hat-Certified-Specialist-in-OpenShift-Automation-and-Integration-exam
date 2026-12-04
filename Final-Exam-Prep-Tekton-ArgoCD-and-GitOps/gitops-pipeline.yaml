@@ -1,0 +1,36 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: gitops-verify-pipeline
+  namespace: gitops-cicd
+spec:
+  description: Clone a repository and verify the checkout
+  params:
+    - name: git-url
+      type: string
+    - name: git-revision
+      type: string
+      default: master
+  workspaces:
+    - name: shared-workspace
+  tasks:
+    - name: clone-source
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+      workspaces:
+        - name: output
+          workspace: shared-workspace
+    - name: verify-source
+      taskRef:
+        name: verify-checkout
+      runAfter:
+        - clone-source
+      workspaces:
+        - name: source
+          workspace: shared-workspace

@@ -1,0 +1,251 @@
+Lab: GitOps in Practice with Tekton and ArgoCD
+Objectives
+By the end of this lab, you will be able to:
+
+Build a Tekton pipeline that clones a Git repository and produces a build artifact
+Configure an ArgoCD Application to deploy Kubernetes manifests from a Git repository using GitOps
+Verify a running application deployed through the GitOps workflow
+Troubleshoot common Tekton and ArgoCD failures
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Git version control and YAML syntax
+Basic command-line interface experience
+Access to an OpenShift cluster with oc CLI logged in, and cluster-admin or project-admin rights
+Your lab environment includes an OpenShift cluster with the OpenShift Pipelines (Tekton) and OpenShift GitOps (ArgoCD) operators already installed. Verify the CLIs are available:
+
+oc version --client
+tkn version
+If tkn is not installed, install the Tekton CLI:
+
+# Linux x86_64 example - adjust archive name for your platform if needed
+curl -LO https://github.com/tektoncd/cli/releases/latest/download/tkn_Linux_x86_64.tar.gz
+tar -xzf tkn_Linux_x86_64.tar.gz tkn
+sudo mv tkn /usr/local/bin/
+tkn version
+To keep this lab fully self-contained and avoid requiring a personal Git account or credentials, we will use a public, read-only Git repository that OpenShift ships as a standard sample: https://github.com/openshift/http-echo-server-example is not guaranteed available in all environments, so instead we use the well-known OpenShift sample repository below, which is public and requires no authentication.
+
+export SAMPLE_REPO=https://github.com/sclorg/nodejs-ex.git
+This repository is public, so no Git credentials Secret is required anywhere in this lab.
+
+Task 1: Build a Tekton Pipeline That Clones and Verifies Source Code
+Step 1.1: Create the CI/CD Namespace
+oc new-project gitops-cicd
+Deliverable: the project exists. Confirm with:
+
+oc project
+Expected output includes Using project "gitops-cicd".
+
+Step 1.2: Create a Workspace PVC for the Pipeline
+Tekton tasks share files through a workspace backed by a PersistentVolumeClaim.
+
+cat > pipeline-pvc.yaml << 'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pipeline-workspace-pvc
+  namespace: gitops-cicd
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+
+oc apply -f pipeline-pvc.yaml
+Deliverable: the PVC is bound.
+
+oc get pvc pipeline-workspace-pvc -n gitops-cicd
+Expected output shows STATUS as Bound (it may take a few seconds; re-run the command if it shows Pending).
+
+Step 1.3: Create a Task That Clones the Repository and Lists Files
+Instead of writing a custom clone script, we use the standard git-clone ClusterTask that ships with OpenShift Pipelines, and add a second task that verifies the checkout.
+
+cat > verify-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: verify-checkout
+  namespace: gitops-cicd
+spec:
+  description: List files in the cloned repository to confirm the clone succeeded
+  workspaces:
+    - name: source
+      description: Workspace containing the cloned source code
+  steps:
+    - name: list-files
+      image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+      script: |
+        #!/bin/bash
+        set -e
+        echo "Contents of cloned repository:"
+        ls -la "$(workspaces.source.path)"
+        echo "package.json contents (if present):"
+        cat "$(workspaces.source.path)/package.json" 2>/dev/null || echo "No package.json found, but clone succeeded."
+EOF
+
+oc apply -f verify-task.yaml
+Deliverable: confirm the ClusterTask git-clone is available and your new Task was created.
+
+oc get clustertask git-clone
+oc get task verify-checkout -n gitops-cicd
+Expected output: the git-clone ClusterTask is listed, and verify-checkout appears with AGE showing a few seconds.
+
+Step 1.4: Create and Run the Pipeline
+cat > gitops-pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: gitops-verify-pipeline
+  namespace: gitops-cicd
+spec:
+  description: Clone a repository and verify the checkout
+  params:
+    - name: git-url
+      type: string
+    - name: git-revision
+      type: string
+      default: master
+  workspaces:
+    - name: shared-workspace
+  tasks:
+    - name: clone-source
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.git-revision)
+      workspaces:
+        - name: output
+          workspace: shared-workspace
+    - name: verify-source
+      taskRef:
+        name: verify-checkout
+      runAfter:
+        - clone-source
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+EOF
+
+oc apply -f gitops-pipeline.yaml
+Now run the pipeline:
+
+cat > pipeline-run.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: gitops-verify-run
+  namespace: gitops-cicd
+spec:
+  pipelineRef:
+    name: gitops-verify-pipeline
+  params:
+    - name: git-url
+      value: https://github.com/sclorg/nodejs-ex.git
+    - name: git-revision
+      value: master
+  workspaces:
+    - name: shared-workspace
+      persistentVolumeClaim:
+        claimName: pipeline-workspace-pvc
+EOF
+
+oc apply -f pipeline-run.yaml
+Monitor the run:
+
+tkn pipelinerun logs gitops-verify-run -n gitops-cicd -f
+Deliverable: the pipeline completes successfully.
+
+oc get pipelinerun gitops-verify-run -n gitops-cicd
+Expected output shows SUCCEEDED as True. The logs from the verify-source task should show a directory listing including files such as package.json, confirming the clone worked.
+
+Task 2: Deploy an Application with ArgoCD Using GitOps
+Step 2.1: Create the Target Namespace
+oc new-project gitops-dev
+Deliverable: confirm the namespace exists.
+
+oc get project gitops-dev
+Expected output shows the project in Active status.
+
+Step 2.2: Create an ArgoCD Application Pointing at a Public Repository
+We deploy the Kubernetes manifests that already live in the public sclorg/nodejs-ex repository under its openshift directory, which contains a working set of OpenShift template manifests. To keep the deployment simple and fully within our control, we instead point ArgoCD at a small manifest set we create and push is unnecessary here: ArgoCD also supports deploying directly from a public Git repo without any push access, as long as it only needs read access. We will use the built-in ArgoCD guestbook example application manifests, which are public and designed for exactly this kind of demonstration.
+
+cat > argocd-application.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: gitops-demo-dev
+  namespace: openshift-gitops
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/argoproj/argocd-example-apps.git
+    targetRevision: master
+    path: guestbook
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gitops-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+EOF
+
+oc apply -f argocd-application.yaml
+Deliverable: the Application resource is created.
+
+oc get application gitops-demo-dev -n openshift-gitops
+Expected output shows the application listed with a SYNC STATUS column.
+
+Step 2.3: Sync and Verify the Deployment
+Give ArgoCD a moment to detect and sync the application, then check its status.
+
+sleep 20
+oc get application gitops-demo-dev -n openshift-gitops -o jsonpath='{.status.sync.status}{"\n"}{.status.health.status}{"\n"}'
+Expected output shows Synced and Healthy (it may show Progressing briefly before becoming Healthy; wait 30 more seconds and re-run the command if so).
+
+If it has not synced automatically, trigger a manual sync using the ArgoCD CLI-equivalent oc patch, or simply wait, since automated sync is enabled. You can also confirm sync activity in the resource tree:
+
+oc get application gitops-demo-dev -n openshift-gitops -o jsonpath='{.status.resources}' | tr ',' '\n'
+Deliverable: confirm the workload pods are running in the gitops-dev namespace.
+
+oc get pods -n gitops-dev
+oc get svc -n gitops-dev
+Expected output shows two deployments' worth of pods (guestbook-ui and a Redis backend, redis-master) in Running state, and corresponding Services listed.
+
+Step 2.4: Expose and Test the Application
+oc expose svc guestbook-ui -n gitops-dev
+GUESTBOOK_URL=$(oc get route guestbook-ui -n gitops-dev -o jsonpath='{.spec.host}')
+echo "Guestbook URL: http://$GUESTBOOK_URL"
+curl -s -o /dev/null -w "%{http_code}\n" http://$GUESTBOOK_URL
+Deliverable: the curl command returns HTTP status code 200, confirming the GitOps-deployed application is reachable and serving traffic.
+
+Expected Outcomes
+A Tekton Pipeline in the gitops-cicd namespace that successfully clones a Git repository and verifies the checkout, visible as a PipelineRun with SUCCEEDED: True
+An ArgoCD Application in openshift-gitops that is Synced and Healthy, with running pods and a reachable route in the gitops-dev namespace
+Direct, hands-on experience with the two core building blocks of an EX480V2-style GitOps workflow: pipeline-based build/verification with Tekton, and Git-driven continuous deployment with ArgoCD
+Troubleshooting
+Error: PipelineRun stays in status Pending with reason PVC not bound or events show waiting for pod ... to be scheduled Fix: confirm your default StorageClass exists, then re-check the PVC:
+
+oc get storageclass
+oc describe pvc pipeline-workspace-pvc -n gitops-cicd
+Error: tkn pipelinerun logs shows error: pipelineruns.tekton.dev "gitops-verify-run" not found Fix: confirm you applied the file in the correct namespace and list existing runs:
+
+oc get pipelinerun -n gitops-cicd
+oc apply -f pipeline-run.yaml -n gitops-cicd
+Error: ArgoCD Application status shows ComparisonError or Unknown health Fix: describe the application to see the exact sync error, and manually refresh it:
+
+oc describe application gitops-demo-dev -n openshift-gitops
+oc patch application gitops-demo-dev -n openshift-gitops --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
+Conclusion
+In this lab you built a small but complete GitOps workflow using the same tools tested on the EX480V2 exam: a Tekton Pipeline that clones a Git repository and verifies the result, and an ArgoCD Application that continuously syncs Kubernetes manifests from Git into a live namespace. By using public, credential-free repositories for both the pipeline source and the ArgoCD source, you were able to complete the entire flow without needing to provision or manage Git authentication, while still exercising the real mechanics of cloning, task chaining, application syncing, and health verification. You also practiced diagnosing the most common failure points in each tool, PVC binding issues in Tekton and sync/health errors in ArgoCD, which are exactly the kinds of problems you will need to resolve quickly in both real deployments and the certification exam.
