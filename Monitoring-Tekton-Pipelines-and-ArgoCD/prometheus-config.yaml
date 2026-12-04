@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: tekton-monitoring-lab
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    rule_files:
+      - "/etc/prometheus/tekton_rules.yml"
+      - "/etc/prometheus/argocd_rules.yml"
+
+    scrape_configs:
+      - job_name: 'tekton-pipelines-controller'
+        static_configs:
+          - targets: ['tekton-pipelines-controller.tekton-pipelines.svc.cluster.local:9090']
+        metrics_path: /metrics
+
+      - job_name: 'argocd-metrics'
+        static_configs:
+          - targets: ['argocd-metrics.argocd.svc.cluster.local:8082']
+        metrics_path: /metrics
+
+      - job_name: 'argocd-server-metrics'
+        static_configs:
+          - targets: ['argocd-server-metrics.argocd.svc.cluster.local:8083']
+        metrics_path: /metrics
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ['alertmanager:9093']
+
+  tekton_rules.yml: |
+    groups:
+      - name: tekton.rules
+        rules:
+          - alert: TektonPipelineRunFailed
+            expr: increase(tekton_pipelinerun_duration_seconds_count{status="failed"}[10m]) > 0
+            for: 0m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Tekton PipelineRun failed"
+              description: "A PipelineRun in namespace {{ $labels.namespace }} has failed in the last 10 minutes."
+
+  argocd_rules.yml: |
+    groups:
+      - name: argocd.rules
+        rules:
+          - alert: ArgoCDAppNotHealthy
+            expr: argocd_app_info{health_status!="Healthy"} == 1
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "ArgoCD application is not healthy"
+              description: "Application {{ $labels.name }} health status is {{ $labels.health_status }}."
+
+          - alert: ArgoCDAppOutOfSync
+            expr: argocd_app_info{sync_status!="Synced"} == 1
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "ArgoCD application is out of sync"
+              description: "Application {{ $labels.name }} sync status is {{ $labels.sync_status }}."

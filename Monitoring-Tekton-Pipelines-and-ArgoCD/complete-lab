@@ -1,0 +1,543 @@
+Lab 16: Monitoring Tekton Pipelines and ArgoCD with Prometheus and Grafana
+Objectives
+By the end of this lab, you will be able to:
+
+Deploy Prometheus and Grafana into a Kubernetes cluster to monitor a Tekton pipeline
+Configure Tekton and ArgoCD metrics scraping and write Prometheus alerting rules for pipeline failures and unhealthy ArgoCD applications
+Build a Grafana dashboard that visualizes Tekton PipelineRun and ArgoCD application health metrics
+Trigger and verify alerts by simulating a failed pipeline run
+Troubleshoot common issues with metrics scraping and dashboard data sources
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments, ConfigMaps)
+Familiarity with CI/CD pipeline concepts and GitOps principles
+Working knowledge of YAML and the kubectl command-line tool
+Basic knowledge of Prometheus (scrape configs, PromQL) and Grafana (data sources, panels)
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to access your environment - no need to build your own VM or install software.
+
+Your lab environment includes:
+
+A Kubernetes cluster with admin access via kubectl
+Tekton Pipelines pre-installed in the tekton-pipelines namespace
+ArgoCD pre-installed in the argocd namespace
+The tkn CLI and jq available on the path
+Verify your environment before starting:
+
+kubectl get nodes
+kubectl get pods -n tekton-pipelines
+kubectl get pods -n argocd
+tkn version
+You should see a Ready node, running Tekton pods (controller, webhook), and running ArgoCD pods (application-controller, server, repo-server, dex-server, redis).
+
+Task 1: Deploy Prometheus and Grafana and Monitor a Tekton Pipeline
+Subtask 1.1: Create a Monitoring Namespace and Sample Pipeline
+Create a dedicated namespace and switch context to it:
+kubectl create namespace tekton-monitoring-lab
+kubectl config set-context --current --namespace=tekton-monitoring-lab
+Create a Task that can succeed or fail based on a parameter, so we can generate both success and failure metrics later:
+cat << 'EOF' > sample-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: demo-task
+  namespace: tekton-monitoring-lab
+spec:
+  params:
+    - name: should-fail
+      type: string
+      default: "false"
+  steps:
+    - name: run-step
+      image: ubuntu:20.04
+      script: |
+        #!/bin/bash
+        echo "Task started at: $(date)"
+        if [ "$(params.should-fail)" = "true" ]; then
+          echo "Simulating a failure"
+          exit 1
+        fi
+        echo "Task completed successfully at: $(date)"
+EOF
+
+kubectl apply -f sample-task.yaml
+Create a Pipeline that runs the task twice in sequence:
+cat << 'EOF' > sample-pipeline.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: monitoring-demo-pipeline
+  namespace: tekton-monitoring-lab
+spec:
+  params:
+    - name: should-fail
+      type: string
+      default: "false"
+  tasks:
+    - name: first-task
+      taskRef:
+        name: demo-task
+      params:
+        - name: should-fail
+          value: "false"
+    - name: second-task
+      taskRef:
+        name: demo-task
+      params:
+        - name: should-fail
+          value: "$(params.should-fail)"
+      runAfter:
+        - first-task
+EOF
+
+kubectl apply -f sample-pipeline.yaml
+Trigger a successful run and confirm it completes:
+cat << 'EOF' > pipelinerun-success.yaml
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: monitoring-demo-run-success
+  namespace: tekton-monitoring-lab
+spec:
+  pipelineRef:
+    name: monitoring-demo-pipeline
+  params:
+    - name: should-fail
+      value: "false"
+EOF
+
+kubectl apply -f pipelinerun-success.yaml
+tkn pipelinerun logs monitoring-demo-run-success -f -n tekton-monitoring-lab
+Deliverable: tkn pipelinerun list -n tekton-monitoring-lab shows monitoring-demo-run-success with status Succeeded.
+
+Subtask 1.2: Enable Tekton Prometheus Metrics
+Tekton's controller already exposes a Prometheus metrics endpoint on port 9090 once metrics are enabled in its observability ConfigMap.
+
+Update the Tekton observability ConfigMap to use the Prometheus backend:
+kubectl patch configmap config-observability -n tekton-pipelines --type merge -p '{"data":{"metrics.backend-destination":"prometheus","metrics.taskrun.level":"taskrun","metrics.pipelinerun.level":"pipelinerun"}}'
+Restart the controller so the new configuration is picked up:
+kubectl rollout restart deployment/tekton-pipelines-controller -n tekton-pipelines
+kubectl rollout status deployment/tekton-pipelines-controller -n tekton-pipelines
+Confirm the metrics endpoint is being served by the controller pod:
+kubectl exec -n tekton-pipelines deploy/tekton-pipelines-controller -- wget -qO- http://localhost:9090/metrics | head -n 20
+Deliverable: The command prints Prometheus-format metric lines (lines starting with # HELP and # TYPE, followed by metric samples such as tekton_pipelinerun_duration_seconds_count).
+
+Subtask 1.3: Deploy Prometheus with Tekton Scrape Config and Alert Rules
+Create the Prometheus configuration, including a scrape job for the Tekton controller and an alert rule for failed PipelineRuns:
+cat << 'EOF' > prometheus-config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: tekton-monitoring-lab
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    rule_files:
+      - "/etc/prometheus/tekton_rules.yml"
+      - "/etc/prometheus/argocd_rules.yml"
+
+    scrape_configs:
+      - job_name: 'tekton-pipelines-controller'
+        static_configs:
+          - targets: ['tekton-pipelines-controller.tekton-pipelines.svc.cluster.local:9090']
+        metrics_path: /metrics
+
+      - job_name: 'argocd-metrics'
+        static_configs:
+          - targets: ['argocd-metrics.argocd.svc.cluster.local:8082']
+        metrics_path: /metrics
+
+      - job_name: 'argocd-server-metrics'
+        static_configs:
+          - targets: ['argocd-server-metrics.argocd.svc.cluster.local:8083']
+        metrics_path: /metrics
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ['alertmanager:9093']
+
+  tekton_rules.yml: |
+    groups:
+      - name: tekton.rules
+        rules:
+          - alert: TektonPipelineRunFailed
+            expr: increase(tekton_pipelinerun_duration_seconds_count{status="failed"}[10m]) > 0
+            for: 0m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Tekton PipelineRun failed"
+              description: "A PipelineRun in namespace {{ $labels.namespace }} has failed in the last 10 minutes."
+
+  argocd_rules.yml: |
+    groups:
+      - name: argocd.rules
+        rules:
+          - alert: ArgoCDAppNotHealthy
+            expr: argocd_app_info{health_status!="Healthy"} == 1
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "ArgoCD application is not healthy"
+              description: "Application {{ $labels.name }} health status is {{ $labels.health_status }}."
+
+          - alert: ArgoCDAppOutOfSync
+            expr: argocd_app_info{sync_status!="Synced"} == 1
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "ArgoCD application is out of sync"
+              description: "Application {{ $labels.name }} sync status is {{ $labels.sync_status }}."
+EOF
+
+kubectl apply -f prometheus-config.yaml
+Deploy the Prometheus server referencing this ConfigMap:
+cat << 'EOF' > prometheus-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: tekton-monitoring-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.45.0
+          args:
+            - '--config.file=/etc/prometheus/prometheus.yml'
+            - '--storage.tsdb.path=/prometheus/'
+            - '--storage.tsdb.retention.time=6h'
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: prometheus-config-volume
+              mountPath: /etc/prometheus/
+            - name: prometheus-storage-volume
+              mountPath: /prometheus/
+      volumes:
+        - name: prometheus-config-volume
+          configMap:
+            name: prometheus-config
+        - name: prometheus-storage-volume
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-service
+  namespace: tekton-monitoring-lab
+spec:
+  selector:
+    app: prometheus
+  type: ClusterIP
+  ports:
+    - port: 9090
+      targetPort: 9090
+EOF
+
+kubectl apply -f prometheus-deployment.yaml
+kubectl rollout status deployment/prometheus -n tekton-monitoring-lab
+Verify Prometheus has successfully scraped the Tekton target:
+kubectl port-forward svc/prometheus-service 9090:9090 -n tekton-monitoring-lab &
+sleep 3
+curl -s "http://localhost:9090/api/v1/targets" | jq '.data.activeTargets[] | {job: .labels.job, health: .health}'
+Deliverable: The output lists the tekton-pipelines-controller job with "health": "up". The argocd-metrics and argocd-server-metrics jobs may show "down" at this point since ArgoCD metrics are configured in Task 2.
+
+Subtask 1.4: Deploy Grafana and Add the Prometheus Data Source
+Deploy Grafana:
+cat << 'EOF' > grafana-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: tekton-monitoring-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:10.2.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              value: "admin123"
+          volumeMounts:
+            - name: grafana-provisioning
+              mountPath: /etc/grafana/provisioning/datasources
+      volumes:
+        - name: grafana-provisioning
+          configMap:
+            name: grafana-datasources
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana-service
+  namespace: tekton-monitoring-lab
+spec:
+  selector:
+    app: grafana
+  type: ClusterIP
+  ports:
+    - port: 3000
+      targetPort: 3000
+EOF
+Create the datasource provisioning ConfigMap so Prometheus is wired up automatically on startup:
+cat << 'EOF' > grafana-datasources.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: tekton-monitoring-lab
+data:
+  prometheus.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus-service:9090
+        isDefault: true
+        editable: true
+EOF
+
+kubectl apply -f grafana-datasources.yaml
+kubectl apply -f grafana-deployment.yaml
+kubectl rollout status deployment/grafana -n tekton-monitoring-lab
+Access Grafana and confirm the data source works:
+kubectl port-forward svc/grafana-service 3000:3000 -n tekton-monitoring-lab &
+sleep 3
+curl -s -u admin:admin123 http://localhost:3000/api/datasources | jq '.[].name'
+Deliverable: The output includes "Prometheus", confirming Grafana was provisioned with a working data source pointing at the in-cluster Prometheus service.
+
+Task 2: Monitor ArgoCD Application Health and Sync Status
+Subtask 2.1: Enable ArgoCD Metrics and Expose the Metrics Service
+ArgoCD's application-controller already exposes metrics on port 8082 by default; we only need a Service to expose it for scraping.
+
+Confirm the metrics port on the running controller pod:
+kubectl get pod -n argocd -l app.kubernetes.io/name=argocd-application-controller -o jsonpath='{.items[0].spec.containers[0].ports}'
+Create Services that expose the application-controller and server metrics ports:
+cat << 'EOF' > argocd-metrics-services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-metrics
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: argocd-metrics
+spec:
+  ports:
+    - name: metrics
+      port: 8082
+      targetPort: 8082
+  selector:
+    app.kubernetes.io/name: argocd-application-controller
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-server-metrics
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: argocd-server-metrics
+spec:
+  ports:
+    - name: metrics
+      port: 8083
+      targetPort: 8083
+  selector:
+    app.kubernetes.io/name: argocd-server
+EOF
+
+kubectl apply -f argocd-metrics-services.yaml
+Restart Prometheus so it re-resolves the newly created ArgoCD service endpoints, then re-check target health:
+kubectl rollout restart deployment/prometheus -n tekton-monitoring-lab
+kubectl rollout status deployment/prometheus -n tekton-monitoring-lab
+sleep 5
+curl -s "http://localhost:9090/api/v1/targets" | jq '.data.activeTargets[] | {job: .labels.job, health: .health}'
+Deliverable: All three jobs (tekton-pipelines-controller, argocd-metrics, argocd-server-metrics) report "health": "up".
+
+Subtask 2.2: Deploy an ArgoCD Application to Generate Metrics
+Create an ArgoCD Application pointing at a public example repository with automated sync:
+cat << 'EOF' > argocd-demo-app.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: demo-monitoring-app
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/argoproj/argocd-example-apps.git
+    targetRevision: HEAD
+    path: guestbook
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd-demo
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+EOF
+
+kubectl apply -f argocd-demo-app.yaml
+Wait for the application to sync and check its status with the ArgoCD CLI or kubectl:
+kubectl wait --for=jsonpath='{.status.sync.status}'=Synced application/demo-monitoring-app -n argocd --timeout=120s
+kubectl get application demo-monitoring-app -n argocd -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+Deliverable: Output reads Synced Healthy.
+
+Query Prometheus directly to confirm the application appears in the argocd_app_info metric:
+curl -s "http://localhost:9090/api/v1/query?query=argocd_app_info" | jq '.data.result[] | {name: .metric.name, sync: .metric.sync_status, health: .metric.health_status}'
+Deliverable: The result includes an entry with "name": "demo-monitoring-app", "sync": "Synced", "health": "Healthy".
+
+Subtask 2.3: Verify the ArgoCD Alert Rules Are Loaded
+Confirm Prometheus has loaded the ArgoCDAppNotHealthy and ArgoCDAppOutOfSync rules:
+curl -s "http://localhost:9090/api/v1/rules" | jq '.data.groups[] | select(.name=="argocd.rules") | .rules[] | {name: .name, state: .state}'
+Deliverable: Both rules are listed with "state": "inactive" (meaning they are loaded and currently not firing, since the demo app is healthy and synced).
+
+Task 3: Build a Combined Grafana Dashboard for Tekton and ArgoCD
+Subtask 3.1: Create the Dashboard JSON
+Create a dashboard with two panels: Tekton PipelineRun success/failure counts, and ArgoCD application health status.
+
+cat << 'EOF' > cicd-dashboard.json
+{
+  "dashboard": {
+    "id": null,
+    "title": "Tekton and ArgoCD CI/CD Monitoring",
+    "tags": ["tekton", "argocd", "cicd"],
+    "timezone": "browser",
+    "panels": [
+      {
+        "id": 1,
+        "title": "Tekton PipelineRun Outcomes (5m rate)",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "sum by (status) (rate(tekton_pipelinerun_duration_seconds_count[5m]))",
+            "legendFormat": "{{status}}"
+          }
+        ],
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}
+      },
+      {
+        "id": 2,
+        "title": "ArgoCD Application Health",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "argocd_app_info",
+            "legendFormat": "{{name}}: {{health_status}}"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              {"type": "value", "options": {"1": {"text": "Reporting"}}}
+            ]
+          }
+        },
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}
+      },
+      {
+        "id": 3,
+        "title": "ArgoCD Sync Status",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "argocd_app_info",
+            "legendFormat": "{{name}}: {{sync_status}}"
+          }
+        ],
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}
+      },
+      {
+        "id": 4,
+        "title": "Active Tekton PipelineRuns",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "count(tekton_pipelinerun_duration_seconds_count)"
+          }
+        ],
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}
+      }
+    ],
+    "time": {
+      "from": "now-1h",
+      "to": "now"
+    },
+    "refresh": "30s"
+  },
+  "overwrite": true
+}
+EOF
+Subtask 3.2: Import the Dashboard into Grafana via the API
+Import the dashboard using Grafana's HTTP API (the port-forward from Subtask 1.4 must still be active; if it was killed, re-run kubectl port-forward svc/grafana-service 3000:3000 -n tekton-monitoring-lab &):
+curl -s -u admin:admin123 -X POST -H "Content-Type: application/json" \
+  -d @cicd-dashboard.json \
+  http://localhost:3000/api/dashboards/db | jq .
+Confirm the import succeeded and retrieve the dashboard UID:
+DASHBOARD_UID=$(curl -s -u admin:admin123 http://localhost:3000/api/search?query=Tekton | jq -r '.[0].uid')
+echo "Dashboard UID: $DASHBOARD_UID"
+curl -s -u admin:admin123 "http://localhost:3000/api/dashboards/uid/$DASHBOARD_UID" | jq '.dashboard.title'
+Deliverable: The final command prints "Tekton and ArgoCD CI/CD Monitoring", confirming the dashboard was created and is retrievable through the API. You can also open http://localhost:3000 in a browser, log in with admin / admin123, and navigate to Dashboards to view the panels rendering live data.
+
+Subtask 3.3: Trigger a Failure and Observe the Alert Fire
+Run the pipeline with should-fail set to true to generate a failed PipelineRun:
+cat << 'EOF' > pipelinerun-failure.yaml
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: monitoring-demo-run-failure
+  namespace: tekton-monitoring-lab
+spec:
+  pipelineRef:
+    name: monitoring-demo-pipeline
+  params:
+    - name: should-fail
+      value: "true"
+EOF
+
+kubectl apply -f pipelinerun-failure.yaml
+sleep 20
+tkn pipelinerun list -n tekton-monitoring-lab
+Confirm the run shows Failed, then query the TektonPipelineRunFailed alert state in Prometheus:
+curl -s "http://localhost:9090/api/v1/rules" | jq '.data.groups[] | select(.name=="tekton.rules") | .rules[] | {name: .name, state: .state}'
+Deliverable: Within a few evaluation cycles, TektonPipelineRunFailed transitions from "inactive" to "pending" or "firing", since for: 0m means it fires as soon as the underlying expression is true and the metric has been scraped.
+
+Expected Outcomes
+A running Prometheus instance scraping metrics from Tekton's controller and ArgoCD's application-controller and server, with alert rules loaded for pipeline failures and unhealthy or out-of-sync applications
+A Grafana instance provisioned with a Prometheus data source and an imported dashboard showing PipelineRun outcomes and ArgoCD application health/sync status
+A demonstrated end-to-end failure scenario where a failing PipelineRun causes the TektonPipelineRunFailed alert rule to transition out of the inactive state
+Troubleshooting
+Prometheus target for argocd-metrics stays down: Check that the Service selector labels (app.kubernetes.io/name: argocd-application-controller) actually match the labels on the running pod with kubectl get pods -n argocd --show-labels; ArgoCD versions occasionally change default labels.
+Grafana dashboard panels show "No data": Confirm the Grafana data source URL resolves inside the cluster by exec'ing into the Grafana pod and running wget -qO- http://prometheus-service:9090/-/healthy; also verify the PromQL expression directly in the Prometheus UI/API before assuming the dashboard JSON is wrong.
+tekton_pipelinerun_duration_seconds_count metric never appears: Verify the observability ConfigMap patch was applied with kubectl get configmap config-observability -n tekton-pipelines -o yaml and that the controller pod actually restarted (kubectl get pods -n tekton-pipelines should show a recent AGE for the controller pod).
+Conclusion
+In this lab, you deployed a Prometheus and Grafana monitoring stack alongside Tekton Pipelines and ArgoCD, configured metrics scraping for both systems, and wrote alerting rules to detect failed PipelineRuns and unhealthy or out-of-sync ArgoCD applications. You verified the pipeline end to end by provisioning a Grafana dashboard through the API, confirming live data from both tools, and triggering a real pipeline failure to watch the corresponding Prometheus alert change state. These skills translate directly to production CI/CD observability work: the same scrape configuration, alerting rule, and dashboard patterns can be extended to Alertmanager routing for Slack or email notifications, additional Tekton and ArgoCD metrics such as reconciliation latency, and multi-cluster ArgoCD deployments. As a next step, consider integrating Alertmanager with a real notification receiver and adding recording rules to precompute frequently used PromQL expressions for faster dashboard rendering.

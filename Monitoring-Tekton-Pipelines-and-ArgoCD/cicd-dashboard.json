@@ -1,0 +1,70 @@
+{
+  "dashboard": {
+    "id": null,
+    "title": "Tekton and ArgoCD CI/CD Monitoring",
+    "tags": ["tekton", "argocd", "cicd"],
+    "timezone": "browser",
+    "panels": [
+      {
+        "id": 1,
+        "title": "Tekton PipelineRun Outcomes (5m rate)",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "sum by (status) (rate(tekton_pipelinerun_duration_seconds_count[5m]))",
+            "legendFormat": "{{status}}"
+          }
+        ],
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}
+      },
+      {
+        "id": 2,
+        "title": "ArgoCD Application Health",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "argocd_app_info",
+            "legendFormat": "{{name}}: {{health_status}}"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              {"type": "value", "options": {"1": {"text": "Reporting"}}}
+            ]
+          }
+        },
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}
+      },
+      {
+        "id": 3,
+        "title": "ArgoCD Sync Status",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "argocd_app_info",
+            "legendFormat": "{{name}}: {{sync_status}}"
+          }
+        ],
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}
+      },
+      {
+        "id": 4,
+        "title": "Active Tekton PipelineRuns",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "count(tekton_pipelinerun_duration_seconds_count)"
+          }
+        ],
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}
+      }
+    ],
+    "time": {
+      "from": "now-1h",
+      "to": "now"
+    },
+    "refresh": "30s"
+  },
+  "overwrite": true
+}

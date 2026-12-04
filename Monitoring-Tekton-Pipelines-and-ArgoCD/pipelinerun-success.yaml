@@ -1,0 +1,11 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: monitoring-demo-run-success
+  namespace: tekton-monitoring-lab
+spec:
+  pipelineRef:
+    name: monitoring-demo-pipeline
+  params:
+    - name: should-fail
+      value: "false"

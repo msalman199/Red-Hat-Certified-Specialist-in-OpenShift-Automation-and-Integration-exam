@@ -1,0 +1,21 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: demo-task
+  namespace: tekton-monitoring-lab
+spec:
+  params:
+    - name: should-fail
+      type: string
+      default: "false"
+  steps:
+    - name: run-step
+      image: ubuntu:20.04
+      script: |
+        #!/bin/bash
+        echo "Task started at: $(date)"
+        if [ "$(params.should-fail)" = "true" ]; then
+          echo "Simulating a failure"
+          exit 1
+        fi
+        echo "Task completed successfully at: $(date)"

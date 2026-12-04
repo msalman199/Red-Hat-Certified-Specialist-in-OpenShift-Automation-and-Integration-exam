@@ -1,0 +1,25 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: monitoring-demo-pipeline
+  namespace: tekton-monitoring-lab
+spec:
+  params:
+    - name: should-fail
+      type: string
+      default: "false"
+  tasks:
+    - name: first-task
+      taskRef:
+        name: demo-task
+      params:
+        - name: should-fail
+          value: "false"
+    - name: second-task
+      taskRef:
+        name: demo-task
+      params:
+        - name: should-fail
+          value: "$(params.should-fail)"
+      runAfter:
+        - first-task
