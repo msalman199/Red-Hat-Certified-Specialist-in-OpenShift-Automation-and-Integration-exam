@@ -1,0 +1,57 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: debugging-pipeline
+  namespace: pipeline-debugging-lab
+spec:
+  description: Pipeline designed to demonstrate various failure scenarios
+  params:
+  - name: failure-type
+    type: string
+    default: "missing-resource"
+    description: Type of failure to demonstrate
+  tasks:
+  - name: initial-setup
+    taskSpec:
+      steps:
+      - name: setup
+        image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+        script: |
+          #!/bin/sh
+          echo "Pipeline starting..."
+          echo "Failure type: $(params.failure-type)"
+          date
+  - name: conditional-failure
+    runAfter: ["initial-setup"]
+    when:
+    - input: "$(params.failure-type)"
+      operator: in
+      values: ["missing-resource"]
+    taskRef:
+      name: failing-task-missing-resource
+  - name: command-failure
+    runAfter: ["initial-setup"]
+    when:
+    - input: "$(params.failure-type)"
+      operator: in
+      values: ["bad-command"]
+    taskRef:
+      name: failing-task-bad-command
+  - name: timeout-failure
+    runAfter: ["initial-setup"]
+    when:
+    - input: "$(params.failure-type)"
+      operator: in
+      values: ["timeout"]
+    taskRef:
+      name: failing-task-timeout
+  - name: cleanup
+    runAfter: ["conditional-failure", "command-failure", "timeout-failure"]
+    taskSpec:
+      steps:
+      - name: cleanup
+        image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+        script: |
+          #!/bin/sh
+          echo "Cleanup task running..."
+          echo "This task should run regardless of previous failures"

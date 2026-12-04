@@ -1,0 +1,21 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: failing-task-missing-resource
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task that fails due to missing ConfigMap
+  steps:
+  - name: read-config
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      echo "Attempting to read configuration..."
+      cat /config/app.properties
+    volumeMounts:
+    - name: config-volume
+      mountPath: /config
+  volumes:
+  - name: config-volume
+    configMap:
+      name: nonexistent-config

@@ -1,0 +1,16 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: failing-task-timeout
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task that fails due to timeout
+  steps:
+  - name: long-running-process
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    timeout: 30s
+    script: |
+      #!/bin/sh
+      echo "Starting long-running process..."
+      sleep 60
+      echo "Process completed"

@@ -1,0 +1,89 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: debugging-toolkit
+  namespace: pipeline-debugging-lab
+spec:
+  description: Comprehensive debugging toolkit for pipeline troubleshooting
+  params:
+  - name: debug-level
+    type: string
+    default: "info"
+    description: "Debug level: basic, info, or verbose"
+  - name: target-namespace
+    type: string
+    default: "pipeline-debugging-lab"
+  results:
+  - name: debug-report
+    description: Full text content of the generated debug report
+  steps:
+  - name: environment-info
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== ENVIRONMENT DEBUGGING REPORT ===" > /tmp/debug-report.txt
+      echo "Generated at: $(date)" >> /tmp/debug-report.txt
+      echo "Debug level: $(params.debug-level)" >> /tmp/debug-report.txt
+      echo "Target namespace: $(params.target-namespace)" >> /tmp/debug-report.txt
+      echo "" >> /tmp/debug-report.txt
+
+      echo "=== SYSTEM INFORMATION ===" >> /tmp/debug-report.txt
+      echo "Hostname: $(hostname)" >> /tmp/debug-report.txt
+      echo "User: $(whoami)" >> /tmp/debug-report.txt
+      echo "Working directory: $(pwd)" >> /tmp/debug-report.txt
+      echo "Available disk space:" >> /tmp/debug-report.txt
+      df -h >> /tmp/debug-report.txt
+      echo "" >> /tmp/debug-report.txt
+
+      if [ "$(params.debug-level)" != "basic" ]; then
+        echo "=== ENVIRONMENT VARIABLES ===" >> /tmp/debug-report.txt
+        env | sort >> /tmp/debug-report.txt
+        echo "" >> /tmp/debug-report.txt
+      fi
+
+  - name: kubernetes-resources
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== KUBERNETES RESOURCES ===" >> /tmp/debug-report.txt
+
+      echo "Pods in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+      oc get pods -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+      echo "Services in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+      oc get services -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+      if [ "$(params.debug-level)" = "verbose" ]; then
+        echo "ConfigMaps in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+        oc get configmaps -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+        echo "" >> /tmp/debug-report.txt
+
+        echo "Secrets in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+        oc get secrets -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+        echo "" >> /tmp/debug-report.txt
+      fi
+
+  - name: tekton-resources
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== TEKTON RESOURCES ===" >> /tmp/debug-report.txt
+
+      echo "Recent Pipeline Runs:" >> /tmp/debug-report.txt
+      tkn pipelinerun list -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+      echo "Recent Task Runs:" >> /tmp/debug-report.txt
+      tkn taskrun list -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+  - name: publish-report
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== Publishing report to task result ==="
+      cat /tmp/debug-report.txt > "$(results.debug-report.path)"
+      echo "Report copied to result path successfully"
+      wc -l /tmp/debug-report.txt

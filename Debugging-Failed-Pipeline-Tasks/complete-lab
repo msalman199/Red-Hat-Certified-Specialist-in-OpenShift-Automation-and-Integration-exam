@@ -1,0 +1,510 @@
+Lab 17: Debugging Failed Pipeline Tasks
+Objectives
+By the end of this lab, students will be able to:
+
+Identify and diagnose common failure patterns in Tekton pipeline tasks
+Use Tekton CLI (tkn) to inspect failed pipeline runs and task executions
+Navigate the OpenShift Console to analyze pipeline failures through the web interface
+Implement effective error handling strategies in pipeline definitions
+Apply debugging techniques to resolve task failures and improve pipeline reliability
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, containers, namespaces)
+Familiarity with OpenShift Container Platform fundamentals
+Knowledge of Tekton Pipelines concepts (tasks, pipelines, pipeline runs)
+Experience with YAML syntax and configuration files
+Basic command-line interface skills
+This lab uses a pre-configured Al Nafi cloud machine. Click Start Lab to access your environment. Your machine already includes:
+
+OpenShift Container Platform cluster access (oc CLI logged in)
+Tekton Pipelines operator pre-installed
+Tekton CLI (tkn) configured and ready to use
+Git client and text editors
+No additional installation is required. You can verify the CLI tools are present with:
+
+oc version
+tkn version
+Task 1: Setting Up the Lab Environment and Creating Intentionally Failing Pipelines
+Subtask 1.1: Verify Environment Setup
+Verify OpenShift cluster access:
+oc whoami
+oc cluster-info
+Check Tekton installation:
+oc get pods -n openshift-pipelines
+tkn version
+Create a dedicated namespace for this lab:
+oc new-project pipeline-debugging-lab
+oc project pipeline-debugging-lab
+Deliverable: Command output confirming you are logged in (oc whoami returns a username) and the pipeline-debugging-lab project is active (oc project pipeline-debugging-lab returns "Now using project...").
+
+Subtask 1.2: Create Tasks with Common Failure Scenarios
+Create a task that fails due to a missing ConfigMap:
+cat << 'EOF' > failing-task-missing-resource.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: failing-task-missing-resource
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task that fails due to missing ConfigMap
+  steps:
+  - name: read-config
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      echo "Attempting to read configuration..."
+      cat /config/app.properties
+    volumeMounts:
+    - name: config-volume
+      mountPath: /config
+  volumes:
+  - name: config-volume
+    configMap:
+      name: nonexistent-config
+EOF
+
+oc apply -f failing-task-missing-resource.yaml
+Create a task that fails due to an incorrect command:
+cat << 'EOF' > failing-task-bad-command.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: failing-task-bad-command
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task that fails due to incorrect command
+  steps:
+  - name: bad-command
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      echo "Running a command that doesn't exist..."
+      nonexistent-command --help
+      echo "This line will never be reached"
+EOF
+
+oc apply -f failing-task-bad-command.yaml
+Create a task that fails due to a timeout:
+cat << 'EOF' > failing-task-timeout.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: failing-task-timeout
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task that fails due to timeout
+  steps:
+  - name: long-running-process
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    timeout: 30s
+    script: |
+      #!/bin/sh
+      echo "Starting long-running process..."
+      sleep 60
+      echo "Process completed"
+EOF
+
+oc apply -f failing-task-timeout.yaml
+Deliverable: Running tkn task list shows all three tasks (failing-task-missing-resource, failing-task-bad-command, failing-task-timeout) registered in the pipeline-debugging-lab namespace.
+
+Subtask 1.3: Create a Pipeline with Multiple Failure Points
+cat << 'EOF' > debugging-pipeline.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: debugging-pipeline
+  namespace: pipeline-debugging-lab
+spec:
+  description: Pipeline designed to demonstrate various failure scenarios
+  params:
+  - name: failure-type
+    type: string
+    default: "missing-resource"
+    description: Type of failure to demonstrate
+  tasks:
+  - name: initial-setup
+    taskSpec:
+      steps:
+      - name: setup
+        image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+        script: |
+          #!/bin/sh
+          echo "Pipeline starting..."
+          echo "Failure type: $(params.failure-type)"
+          date
+  - name: conditional-failure
+    runAfter: ["initial-setup"]
+    when:
+    - input: "$(params.failure-type)"
+      operator: in
+      values: ["missing-resource"]
+    taskRef:
+      name: failing-task-missing-resource
+  - name: command-failure
+    runAfter: ["initial-setup"]
+    when:
+    - input: "$(params.failure-type)"
+      operator: in
+      values: ["bad-command"]
+    taskRef:
+      name: failing-task-bad-command
+  - name: timeout-failure
+    runAfter: ["initial-setup"]
+    when:
+    - input: "$(params.failure-type)"
+      operator: in
+      values: ["timeout"]
+    taskRef:
+      name: failing-task-timeout
+  - name: cleanup
+    runAfter: ["conditional-failure", "command-failure", "timeout-failure"]
+    taskSpec:
+      steps:
+      - name: cleanup
+        image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+        script: |
+          #!/bin/sh
+          echo "Cleanup task running..."
+          echo "This task should run regardless of previous failures"
+EOF
+
+oc apply -f debugging-pipeline.yaml
+Deliverable: tkn pipeline list shows debugging-pipeline in Succeeded (created) state, ready to be started with different failure-type parameter values.
+
+Task 2: Using Tekton CLI to Debug Failed Tasks
+Subtask 2.1: Execute and Analyze a Failing Pipeline Run
+Start a pipeline run with the missing-resource failure:
+tkn pipeline start debugging-pipeline \
+  --param failure-type=missing-resource \
+  --showlog
+The run will fail because the nonexistent-config ConfigMap does not exist, so the pod cannot mount the volume.
+
+List pipeline runs and capture the latest one:
+tkn pipelinerun list
+LATEST_RUN=$(tkn pipelinerun list -o name | head -1 | cut -d'/' -f2)
+echo "Latest run: $LATEST_RUN"
+Describe the failed pipeline run:
+tkn pipelinerun describe "$LATEST_RUN"
+Look for the Status field showing False and a Message describing the volume mount failure (for example, configmap "nonexistent-config" not found).
+
+Deliverable: Paste the Message line from tkn pipelinerun describe output into a text file named task2-finding.txt, and confirm it references the missing ConfigMap.
+
+Subtask 2.2: Inspect Task Run Logs
+List task runs belonging to the failed pipeline run:
+tkn taskrun list
+Identify and describe the failed task run:
+FAILED_TASKRUN=$(tkn taskrun list --output name | grep conditional-failure | head -1 | cut -d'/' -f2)
+tkn taskrun describe "$FAILED_TASKRUN"
+View the raw logs:
+tkn taskrun logs "$FAILED_TASKRUN"
+Export the task run to YAML for offline analysis:
+oc get taskrun "$FAILED_TASKRUN" -o yaml > failed-taskrun-analysis.yaml
+grep -A5 "conditions:" failed-taskrun-analysis.yaml
+Deliverable: The file failed-taskrun-analysis.yaml exists locally and its status.conditions section shows status: "False" with a reason field such as PodCreationFailed or TaskRunValidationFailed.
+
+Subtask 2.3: Debug Command and Timeout Failures
+Run the bad-command scenario and inspect its logs:
+tkn pipeline start debugging-pipeline \
+  --param failure-type=bad-command \
+  --showlog
+
+LATEST_RUN=$(tkn pipelinerun list -o name | head -1 | cut -d'/' -f2)
+COMMAND_TASKRUN=$(tkn taskrun list --output name | grep command-failure | head -1 | cut -d'/' -f2)
+tkn taskrun logs "$COMMAND_TASKRUN"
+Expect a shell error similar to nonexistent-command: command not found followed by a non-zero exit code recorded in the task run status.
+
+Run the timeout scenario:
+tkn pipeline start debugging-pipeline \
+  --param failure-type=timeout \
+  --showlog
+Check the timeout reason directly with oc:
+TIMEOUT_TASKRUN=$(tkn taskrun list --output name | grep timeout-failure | head -1 | cut -d'/' -f2)
+oc get taskrun "$TIMEOUT_TASKRUN" -o jsonpath='{.status.conditions[0].reason}'
+echo
+oc get taskrun "$TIMEOUT_TASKRUN" -o jsonpath='{.status.conditions[0].message}'
+echo
+Deliverable: You can state, for each of the three failure types (missing-resource, bad-command, timeout), the exact reason string reported in the task run status (for example TaskRunTimeout, Failed, PodCreationFailed).
+
+Task 3: Debugging Visually in the OpenShift Console and Building an Error-Handling Task
+Subtask 3.1: Navigate Pipeline Views in the Console
+Open the OpenShift Console URL provided in your lab environment and log in.
+In the left navigation menu, click Pipelines > Pipelines, and switch to the pipeline-debugging-lab project.
+Click on debugging-pipeline and review the Details, YAML, Pipeline Runs, and Parameters tabs.
+Click the Pipeline Runs tab, then open the most recent failed run. Observe the visual flow diagram: failed tasks are outlined in red, and the cleanup task still runs because of runAfter.
+Click on a failed task node, open the Logs tab, and confirm the same error message you saw earlier via tkn taskrun logs.
+Deliverable: Take a screenshot (or note the on-screen text) of the failed task's Logs tab; the error text should match what you retrieved via the CLI in Task 2.
+
+Subtask 3.2: Build a Task with Real Error Handling and Results
+Now build a task that captures success/failure information into declared results, so both the CLI and Console can surface structured debugging information instead of just raw logs.
+
+cat << 'EOF' > robust-task-with-error-handling.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: robust-task-with-error-handling
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task demonstrating error handling and result reporting
+  params:
+  - name: operation
+    type: string
+    default: "network-test"
+  - name: retry-count
+    type: string
+    default: "3"
+  results:
+  - name: operation-status
+    description: Final status of the operation (success or failed)
+  - name: error-details
+    description: Human-readable details about the outcome
+  steps:
+  - name: pre-check
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      set -e
+      echo "=== Pre-execution Checks ==="
+      echo "Operation: $(params.operation)"
+      echo "Retry count: $(params.retry-count)"
+      echo "Timestamp: $(date)"
+      if ! command -v curl &> /dev/null; then
+        echo "Installing curl..."
+        microdnf install -y curl
+      fi
+      echo "Pre-checks completed successfully"
+
+  - name: main-operation
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+
+      handle_error() {
+        local exit_code=$1
+        local error_message=$2
+        echo "ERROR: $error_message (Exit code: $exit_code)"
+        echo -n "$error_message" > "$(results.error-details.path)"
+        echo -n "failed" > "$(results.operation-status.path)"
+        exit $exit_code
+      }
+
+      retry_operation() {
+        local max_attempts=$(params.retry-count)
+        local attempt=1
+
+        while [ $attempt -le $max_attempts ]; do
+          echo "Attempt $attempt of $max_attempts"
+
+          case "$(params.operation)" in
+            "network-test")
+              if curl -s --connect-timeout 5 https://httpbin.org/status/200 > /dev/null; then
+                echo "Network test successful"
+                echo -n "success" > "$(results.operation-status.path)"
+                echo -n "Network connectivity verified" > "$(results.error-details.path)"
+                return 0
+              else
+                echo "Network test failed on attempt $attempt"
+              fi
+              ;;
+            "file-operation")
+              if echo "test data" > /tmp/test-file.txt && [ -f /tmp/test-file.txt ]; then
+                echo "File operation successful"
+                echo -n "success" > "$(results.operation-status.path)"
+                echo -n "File created successfully" > "$(results.error-details.path)"
+                return 0
+              else
+                echo "File operation failed on attempt $attempt"
+              fi
+              ;;
+            "simulate-failure")
+              if [ $attempt -eq $max_attempts ]; then
+                echo "Simulated operation successful on final attempt"
+                echo -n "success" > "$(results.operation-status.path)"
+                echo -n "Operation succeeded after retries" > "$(results.error-details.path)"
+                return 0
+              else
+                echo "Simulated failure on attempt $attempt"
+              fi
+              ;;
+            *)
+              handle_error 1 "Unknown operation: $(params.operation)"
+              ;;
+          esac
+
+          attempt=$((attempt + 1))
+          if [ $attempt -le $max_attempts ]; then
+            echo "Waiting 5 seconds before retry..."
+            sleep 5
+          fi
+        done
+
+        handle_error 1 "Operation failed after $max_attempts attempts"
+      }
+
+      echo "=== Starting Main Operation ==="
+      retry_operation
+
+  - name: post-operation
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== Post-operation Summary ==="
+      if [ -f "$(results.operation-status.path)" ]; then
+        status=$(cat "$(results.operation-status.path)")
+        echo "Operation status: $status"
+      fi
+      if [ -f "$(results.error-details.path)" ]; then
+        details=$(cat "$(results.error-details.path)")
+        echo "Details: $details"
+      fi
+      rm -f /tmp/test-file.txt
+      echo "Cleanup completed"
+EOF
+
+oc apply -f robust-task-with-error-handling.yaml
+Deliverable: Apply succeeds with task.tekton.dev/robust-task-with-error-handling created (or configured).
+
+Subtask 3.3: Test the Error-Handling Task and Verify Results
+Test a successful network operation:
+tkn task start robust-task-with-error-handling \
+  --param operation=network-test \
+  --param retry-count=3 \
+  --showlog
+Test a simulated failure that succeeds on the final retry:
+tkn task start robust-task-with-error-handling \
+  --param operation=simulate-failure \
+  --param retry-count=3 \
+  --showlog
+Test an unknown operation to trigger a genuine failure path:
+tkn task start robust-task-with-error-handling \
+  --param operation=unknown-operation \
+  --param retry-count=1 \
+  --showlog
+Verify the results were actually populated by inspecting the TaskRun:
+LATEST_TR=$(tkn taskrun list -o name | head -1 | cut -d'/' -f2)
+oc get taskrun "$LATEST_TR" -o jsonpath='{.status.taskResults}'
+echo
+Expect to see operation-status set to failed and error-details set to Unknown operation: unknown-operation for the third run, and success values for the first two runs.
+
+Deliverable: For each of the three runs, record the value of operation-status and error-details from oc get taskrun ... -o jsonpath='{.status.taskResults}'. The unknown-operation run must show failed with a message naming the invalid operation, proving the error-handling path and results reporting both work end to end.
+
+Subtask 3.4: Build a Debugging Toolkit Task with a Verified Report Result
+Create a task that gathers environment and Kubernetes state into a single report, and correctly copies that report into a declared result path so downstream tasks or operators can retrieve it.
+
+cat << 'EOF' > debugging-toolkit-task.yaml
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: debugging-toolkit
+  namespace: pipeline-debugging-lab
+spec:
+  description: Comprehensive debugging toolkit for pipeline troubleshooting
+  params:
+  - name: debug-level
+    type: string
+    default: "info"
+    description: "Debug level: basic, info, or verbose"
+  - name: target-namespace
+    type: string
+    default: "pipeline-debugging-lab"
+  results:
+  - name: debug-report
+    description: Full text content of the generated debug report
+  steps:
+  - name: environment-info
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== ENVIRONMENT DEBUGGING REPORT ===" > /tmp/debug-report.txt
+      echo "Generated at: $(date)" >> /tmp/debug-report.txt
+      echo "Debug level: $(params.debug-level)" >> /tmp/debug-report.txt
+      echo "Target namespace: $(params.target-namespace)" >> /tmp/debug-report.txt
+      echo "" >> /tmp/debug-report.txt
+
+      echo "=== SYSTEM INFORMATION ===" >> /tmp/debug-report.txt
+      echo "Hostname: $(hostname)" >> /tmp/debug-report.txt
+      echo "User: $(whoami)" >> /tmp/debug-report.txt
+      echo "Working directory: $(pwd)" >> /tmp/debug-report.txt
+      echo "Available disk space:" >> /tmp/debug-report.txt
+      df -h >> /tmp/debug-report.txt
+      echo "" >> /tmp/debug-report.txt
+
+      if [ "$(params.debug-level)" != "basic" ]; then
+        echo "=== ENVIRONMENT VARIABLES ===" >> /tmp/debug-report.txt
+        env | sort >> /tmp/debug-report.txt
+        echo "" >> /tmp/debug-report.txt
+      fi
+
+  - name: kubernetes-resources
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== KUBERNETES RESOURCES ===" >> /tmp/debug-report.txt
+
+      echo "Pods in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+      oc get pods -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+      echo "Services in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+      oc get services -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+      if [ "$(params.debug-level)" = "verbose" ]; then
+        echo "ConfigMaps in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+        oc get configmaps -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+        echo "" >> /tmp/debug-report.txt
+
+        echo "Secrets in namespace $(params.target-namespace):" >> /tmp/debug-report.txt
+        oc get secrets -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+        echo "" >> /tmp/debug-report.txt
+      fi
+
+  - name: tekton-resources
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== TEKTON RESOURCES ===" >> /tmp/debug-report.txt
+
+      echo "Recent Pipeline Runs:" >> /tmp/debug-report.txt
+      tkn pipelinerun list -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+      echo "Recent Task Runs:" >> /tmp/debug-report.txt
+      tkn taskrun list -n $(params.target-namespace) >> /tmp/debug-report.txt 2>&1
+      echo "" >> /tmp/debug-report.txt
+
+  - name: publish-report
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== Publishing report to task result ==="
+      cat /tmp/debug-report.txt > "$(results.debug-report.path)"
+      echo "Report copied to result path successfully"
+      wc -l /tmp/debug-report.txt
+EOF
+
+oc apply -f debugging-toolkit-task.yaml
+Note the dedicated publish-report step: without an explicit step that copies /tmp/debug-report.txt into $(results.debug-report.path), the declared result would never be populated, and any downstream task referencing $(tasks.<name>.results.debug-report) would fail. Each step in a Tekton task runs in its own container but shares the task's filesystem, so /tmp/debug-report.txt written in earlier steps remains readable in the final step.
+
+Run the task and verify the result is populated:
+
+tkn task start debugging-toolkit \
+  --param debug-level=verbose \
+  --param target-namespace=pipeline-debugging-lab \
+  --showlog
+
+LATEST_TR=$(tkn taskrun list -o name | head -1 | cut -d'/' -f2)
+oc get taskrun "$LATEST_TR" -o jsonpath='{.status.taskResults[?(@.name=="debug-report")].value}' | head -c 500
+echo
+Deliverable: The oc get taskrun ... jsonpath command prints the beginning of the debug report text (starting with === ENVIRONMENT DEBUGGING REPORT ===), proving the debug-report result was actually populated from the file rather than left empty.
+
+Expected Outcomes
+You can independently reproduce, locate, and explain at least three distinct pipeline task failure modes (missing resource, bad command, timeout) using both tkn CLI output and the OpenShift Console.
+You can design Tekton tasks that capture success/failure state and diagnostic detail into declared results, and you can verify with oc get taskrun -o jsonpath that those results are actually populated rather than left empty.
+You understand why every declared result needs an explicit step that writes to its result path, and you can identify this gap when reviewing someone else's task definition.
+Troubleshooting
+If a TaskRun shows status: Unknown and never transitions to True or False, what would you check first in the pod's events and container statuses to determine whether it is still running, stuck in ImagePullBackOff, or blocked on a resource it is waiting for?
+If a task's declared results field shows an empty string in oc get taskrun -o jsonpath even though the task run succeeded, which step in the task's script would you inspect first, and what evidence in the container logs would confirm whether the result file was ever written to its expected path?
+Conclusion
+In this lab, you built and deliberately broke Tekton pipelines to practice real debugging workflows: creating tasks that fail due to missing resources, bad commands, and timeouts, then tracing those failures through both the tkn CLI and the OpenShift Console. You went further by building a task with genuine error handling that writes structured operation-status and error-details results, and you verified those results with oc get taskrun -o jsonpath rather than assuming they worked. Finally, you constructed a multi-step debugging toolkit task and learned firsthand why a declared result must have an explicit step copying data into its result path, since a missing publish step silently breaks any downstream consumer of that result. These skills transfer directly to production CI/CD environments, where quickly distinguishing between infrastructure failures, script errors, and timeout misconfigurations is essential to keeping delivery pipelines reliable.
+

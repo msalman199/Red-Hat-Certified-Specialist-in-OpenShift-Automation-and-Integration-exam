@@ -1,0 +1,15 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: failing-task-bad-command
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task that fails due to incorrect command
+  steps:
+  - name: bad-command
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      echo "Running a command that doesn't exist..."
+      nonexistent-command --help
+      echo "This line will never be reached"

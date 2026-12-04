@@ -1,0 +1,120 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: robust-task-with-error-handling
+  namespace: pipeline-debugging-lab
+spec:
+  description: Task demonstrating error handling and result reporting
+  params:
+  - name: operation
+    type: string
+    default: "network-test"
+  - name: retry-count
+    type: string
+    default: "3"
+  results:
+  - name: operation-status
+    description: Final status of the operation (success or failed)
+  - name: error-details
+    description: Human-readable details about the outcome
+  steps:
+  - name: pre-check
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      set -e
+      echo "=== Pre-execution Checks ==="
+      echo "Operation: $(params.operation)"
+      echo "Retry count: $(params.retry-count)"
+      echo "Timestamp: $(date)"
+      if ! command -v curl &> /dev/null; then
+        echo "Installing curl..."
+        microdnf install -y curl
+      fi
+      echo "Pre-checks completed successfully"
+
+  - name: main-operation
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+
+      handle_error() {
+        local exit_code=$1
+        local error_message=$2
+        echo "ERROR: $error_message (Exit code: $exit_code)"
+        echo -n "$error_message" > "$(results.error-details.path)"
+        echo -n "failed" > "$(results.operation-status.path)"
+        exit $exit_code
+      }
+
+      retry_operation() {
+        local max_attempts=$(params.retry-count)
+        local attempt=1
+
+        while [ $attempt -le $max_attempts ]; do
+          echo "Attempt $attempt of $max_attempts"
+
+          case "$(params.operation)" in
+            "network-test")
+              if curl -s --connect-timeout 5 https://httpbin.org/status/200 > /dev/null; then
+                echo "Network test successful"
+                echo -n "success" > "$(results.operation-status.path)"
+                echo -n "Network connectivity verified" > "$(results.error-details.path)"
+                return 0
+              else
+                echo "Network test failed on attempt $attempt"
+              fi
+              ;;
+            "file-operation")
+              if echo "test data" > /tmp/test-file.txt && [ -f /tmp/test-file.txt ]; then
+                echo "File operation successful"
+                echo -n "success" > "$(results.operation-status.path)"
+                echo -n "File created successfully" > "$(results.error-details.path)"
+                return 0
+              else
+                echo "File operation failed on attempt $attempt"
+              fi
+              ;;
+            "simulate-failure")
+              if [ $attempt -eq $max_attempts ]; then
+                echo "Simulated operation successful on final attempt"
+                echo -n "success" > "$(results.operation-status.path)"
+                echo -n "Operation succeeded after retries" > "$(results.error-details.path)"
+                return 0
+              else
+                echo "Simulated failure on attempt $attempt"
+              fi
+              ;;
+            *)
+              handle_error 1 "Unknown operation: $(params.operation)"
+              ;;
+          esac
+
+          attempt=$((attempt + 1))
+          if [ $attempt -le $max_attempts ]; then
+            echo "Waiting 5 seconds before retry..."
+            sleep 5
+          fi
+        done
+
+        handle_error 1 "Operation failed after $max_attempts attempts"
+      }
+
+      echo "=== Starting Main Operation ==="
+      retry_operation
+
+  - name: post-operation
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/bash
+      echo "=== Post-operation Summary ==="
+      if [ -f "$(results.operation-status.path)" ]; then
+        status=$(cat "$(results.operation-status.path)")
+        echo "Operation status: $status"
+      fi
+      if [ -f "$(results.error-details.path)" ]; then
+        details=$(cat "$(results.error-details.path)")
+        echo "Details: $details"
+      fi
+      rm -f /tmp/test-file.txt
+      echo "Cleanup completed"
