@@ -1,0 +1,15 @@
+apiVersion: tekton.dev/v1beta1
+kind: TaskRun
+metadata:
+  name: resource-test-run
+  namespace: pipeline-scaling
+spec:
+  taskRef:
+    name: resource-managed-build
+  params:
+  - name: image-name
+    value: "scalable-app-v1"
+  - name: cpu-request
+    value: "300m"
+  - name: memory-request
+    value: "768Mi"

@@ -1,0 +1,50 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: integration-test-task
+  namespace: pipeline-scaling
+spec:
+  params:
+  - name: app-name
+    type: string
+  workspaces:
+  - name: test-data
+  steps:
+  - name: integration-tests
+    image: docker.io/library/alpine:latest
+    resources:
+      requests:
+        cpu: "300m"
+        memory: "1Gi"
+      limits:
+        cpu: "1.5"
+        memory: "3Gi"
+    script: |
+      #!/bin/sh
+      echo "Running integration tests for $(params.app-name)"
+      
+      # Check if all build artifacts exist
+      echo "Verifying build artifacts..."
+      for variant in frontend backend api; do
+        if [ -f "$(workspaces.test-data.path)/builds/$variant/build-info.txt" ]; then
+          echo "✓ $variant build artifact found"
+          cat $(workspaces.test-data.path)/builds/$variant/build-info.txt
+        else
+          echo "✗ $variant build artifact missing"
+          exit 1
+        fi
+      done
+      
+      # Run integration tests
+      echo "Executing integration test suite..."
+      
+      # Simulate comprehensive testing
+      for i in $(seq 1 5); do
+        echo "Running test batch $i/5..."
+        sleep 10
+      done
+      
+      # Create test results
+      mkdir -p $(workspaces.test-data.path)/tests
+      echo "All integration tests passed at $(date)" > $(workspaces.test-data.path)/tests/results.txt
+      echo "Tests completed successfully"

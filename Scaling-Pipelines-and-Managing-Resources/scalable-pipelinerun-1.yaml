@@ -1,0 +1,19 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: scalable-deployment-run-1
+  namespace: pipeline-scaling
+spec:
+  pipelineRef:
+    name: scalable-deployment-pipeline
+  params:
+  - name: app-name
+    value: "app-instance-1"
+  - name: replicas
+    value: "3"
+  - name: parallel-jobs
+    value: "2"
+  workspaces:
+  - name: shared-data
+    persistentVolumeClaim:
+      claimName: pipeline-workspace

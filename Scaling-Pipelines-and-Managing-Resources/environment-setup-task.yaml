@@ -1,0 +1,48 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: environment-setup
+  namespace: pipeline-scaling
+spec:
+  params:
+  - name: app-name
+    type: string
+  workspaces:
+  - name: output
+  results:
+  - name: job-ids
+    description: Generated job IDs for parallel processing
+  steps:
+  - name: setup
+    image: docker.io/library/alpine:latest
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "256Mi"
+      limits:
+        cpu: "500m"
+        memory: "1Gi"
+    script: |
+      #!/bin/sh
+      echo "Setting up environment for $(params.app-name)"
+      
+      # Create workspace structure
+      mkdir -p $(workspaces.output.path)/builds
+      mkdir -p $(workspaces.output.path)/tests
+      mkdir -p $(workspaces.output.path)/deploy
+      
+      # Generate job IDs for parallel processing
+      echo "job-001 job-002 job-003" > $(results.job-ids.path)
+      
+      # Create configuration files
+      cat << 'CONFIG' > $(workspaces.output.path)/app-config.yaml
+      app:
+        name: $(params.app-name)
+        version: "1.0.0"
+        scaling:
+          enabled: true
+          max_replicas: 10
+      CONFIG
+      
+      echo "Environment setup completed"
+      ls -la $(workspaces.output.path)

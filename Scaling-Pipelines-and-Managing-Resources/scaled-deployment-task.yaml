@@ -1,0 +1,70 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: scaled-deployment-task
+  namespace: pipeline-scaling
+spec:
+  params:
+  - name: app-name
+    type: string
+  - name: replicas
+    type: string
+    default: "3"
+  steps:
+  - name: deploy
+    image: docker.io/library/alpine:latest
+    resources:
+      requests:
+        cpu: "200m"
+        memory: "512Mi"
+      limits:
+        cpu: "1"
+        memory: "2Gi"
+    script: |
+      #!/bin/sh
+      echo "Deploying $(params.app-name) with $(params.replicas) replicas"
+      
+      # Simulate deployment process
+      echo "Creating deployment configuration..."
+      
+      # Generate deployment manifest
+      cat << DEPLOY > /tmp/deployment.yaml
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: $(params.app-name)
+        namespace: pipeline-scaling
+      spec:
+        replicas: $(params.replicas)
+        selector:
+          matchLabels:
+            app: $(params.app-name)
+        template:
+          metadata:
+            labels:
+              app: $(params.app-name)
+          spec:
+            containers:
+            - name: app
+              image: nginx:alpine
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  cpu: "200m"
+                  memory: "256Mi"
+      DEPLOY
+      
+      echo "Deployment configuration created:"
+      cat /tmp/deployment.yaml
+      
+      # Simulate deployment steps
+      echo "Rolling out deployment..."
+      for i in $(seq 1 $(params.replicas)); do
+        echo "Starting replica $i/$(params.replicas)..."
+        sleep 5
+      done
+      
+      echo "Deployment completed successfully"
+      echo "Application $(params.app-name) is now running with $(params.replicas) replicas"

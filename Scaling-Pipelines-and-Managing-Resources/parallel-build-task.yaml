@@ -1,0 +1,58 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: parallel-build-task
+  namespace: pipeline-scaling
+spec:
+  params:
+  - name: app-name
+    type: string
+  - name: build-variant
+    type: string
+  - name: job-id
+    type: string
+    default: "default-job"
+  workspaces:
+  - name: source
+  steps:
+  - name: build
+    image: docker.io/library/alpine:latest
+    resources:
+      requests:
+        cpu: "200m"
+        memory: "512Mi"
+      limits:
+        cpu: "1"
+        memory: "2Gi"
+    script: |
+      #!/bin/sh
+      echo "Building $(params.build-variant) for $(params.app-name)"
+      echo "Job ID: $(params.job-id)"
+      
+      # Simulate intensive build process
+      echo "Starting build process..."
+      
+      # Create build artifacts
+      mkdir -p $(workspaces.source.path)/builds/$(params.build-variant)
+      
+      # Simulate compilation time based on variant
+      case "$(params.build-variant)" in
+        "frontend")
+          echo "Building frontend components..."
+          sleep 45
+          ;;
+        "backend")
+          echo "Building backend services..."
+          sleep 60
+          ;;
+        "api")
+          echo "Building API layer..."
+          sleep 30
+          ;;
+      esac
+      
+      # Create build artifact
+      echo "Build completed at $(date)" > $(workspaces.source.path)/builds/$(params.build-variant)/build-info.txt
+      echo "Variant: $(params.build-variant)" >> $(workspaces.source.path)/builds/$(params.build-variant)/build-info.txt
+      
+      echo "Build completed successfully for $(params.build-variant)"

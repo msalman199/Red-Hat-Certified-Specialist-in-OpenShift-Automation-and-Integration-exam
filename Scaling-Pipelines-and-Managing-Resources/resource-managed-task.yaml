@@ -1,0 +1,57 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: resource-managed-build
+  namespace: pipeline-scaling
+spec:
+  params:
+  - name: image-name
+    type: string
+    default: "my-app"
+  - name: cpu-request
+    type: string
+    default: "200m"
+  - name: memory-request
+    type: string
+    default: "512Mi"
+  steps:
+  - name: build-step
+    image: docker.io/library/alpine:latest
+    resources:
+      requests:
+        cpu: $(params.cpu-request)
+        memory: $(params.memory-request)
+      limits:
+        cpu: "1"
+        memory: "2Gi"
+    script: |
+      #!/bin/sh
+      echo "Building application: $(params.image-name)"
+      echo "Allocated CPU: $(params.cpu-request)"
+      echo "Allocated Memory: $(params.memory-request)"
+      
+      # Simulate build process
+      echo "Starting build process..."
+      sleep 30
+      
+      # Show resource usage
+      echo "Current resource usage:"
+      cat /proc/meminfo | grep MemAvailable
+      echo "Build completed successfully"
+  - name: test-step
+    image: docker.io/library/alpine:latest
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "256Mi"
+      limits:
+        cpu: "500m"
+        memory: "1Gi"
+    script: |
+      #!/bin/sh
+      echo "Running tests for $(params.image-name)"
+      
+      # Simulate testing
+      echo "Executing unit tests..."
+      sleep 15
+      echo "All tests passed"

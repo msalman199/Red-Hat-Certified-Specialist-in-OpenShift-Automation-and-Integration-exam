@@ -1,0 +1,63 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: scalable-deployment-pipeline
+  namespace: pipeline-scaling
+spec:
+  params:
+  - name: app-name
+    type: string
+    default: "scalable-app"
+  - name: replicas
+    type: string
+    default: "3"
+  - name: parallel-jobs
+    type: string
+    default: "2"
+  workspaces:
+  - name: shared-data
+  tasks:
+  - name: prepare-environment
+    taskRef:
+      name: environment-setup
+    params:
+    - name: app-name
+      value: $(params.app-name)
+    workspaces:
+    - name: output
+      workspace: shared-data
+  - name: parallel-builds
+    runAfter: ["prepare-environment"]
+    taskRef:
+      name: parallel-build-task
+    params:
+    - name: app-name
+      value: $(params.app-name)
+    - name: job-id
+      value: "$(tasks.prepare-environment.results.job-ids[*])"
+    workspaces:
+    - name: source
+      workspace: shared-data
+    matrix:
+      params:
+      - name: build-variant
+        value: ["frontend", "backend", "api"]
+  - name: integration-tests
+    runAfter: ["parallel-builds"]
+    taskRef:
+      name: integration-test-task
+    params:
+    - name: app-name
+      value: $(params.app-name)
+    workspaces:
+    - name: test-data
+      workspace: shared-data
+  - name: deploy-scaled
+    runAfter: ["integration-tests"]
+    taskRef:
+      name: scaled-deployment-task
+    params:
+    - name: app-name
+      value: $(params.app-name)
+    - name: replicas
+      value: $(params.replicas)
